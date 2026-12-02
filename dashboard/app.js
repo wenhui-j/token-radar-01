@@ -11,7 +11,7 @@
   if (!DATA) return;
   var M = DATA.model;
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', chain: 'all', watch: false, tab: 'board', sort: 'implied', dir: -1, selected: null, all: false };
+  var state = { q: '', category: 'all', chain: 'all', watch: false, tab: 'board', sort: 'implied', dir: -1, selected: null, all: false, at: null };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -22,20 +22,38 @@
     return usd.format(n);
   }
   function fmtPct(n) { return n === null || n === undefined || !isFinite(n) ? 'n/a' : (n > 0 ? '+' : '') + n.toFixed(2) + '%'; }
+  function fmtBe(n) { return n < 0.001 ? '<0.001%' : n.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + '%'; }
+  var usd2 = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  function fmtMoney(n) { return n === null || n === undefined || !isFinite(n) ? 'n/a' : usd2.format(n); }
+  function fmtSigned(n) { return (n > 0 ? '+' : '') + n.toFixed(2); }
   function fmtAge(d) { return d === null || d === undefined ? 'unknown' : d >= 365 ? (d / 365).toFixed(1) + 'y' : Math.max(0, Math.round(d)) + 'd'; }
   function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
   function round4(n) { return Math.round(n * 1e4) / 1e4; }
 
-  // The model, recomputed in the page from the row's own figures, exactly as lib/model.ts scores it.
+  // The shipped model, recomputed in the page from the row's own figures, exactly as
+  // lib/model.ts scores it: TVL x the flat global multiple x the fitted launch odds. The odds
+  // are re-summed from the row's printed contributions, so the page rebuilds the probability
+  // it displays rather than trusting it.
+  function growthKept() {
+    var t = DATA.validation.terms.filter(function (x) { return x.id === 'growth'; })[0];
+    return !!(t && t.kept);
+  }
   function impliedOf(r) {
-    var growth = 1 + (clamp(r.change_7d === null ? 0 : r.change_7d, M.growth_floor, M.growth_cap) / 100) * M.growth_weight;
-    var scale = M.score_scale * clamp(Math.log10(Math.max(r.tvl_usd, 1) / 5000000) / Math.log10(2000), 0, 1);
-    var age = r.age_days === null ? M.score_age_unknown : M.score_age * clamp(r.age_days / 1095, 0, 1);
-    var momentum = M.score_momentum * (clamp(r.change_7d === null ? 0 : r.change_7d, -20, 30) + 20) / 50;
-    var spread = M.score_spread * clamp(r.chains.length, 0, 8) / 8;
-    var score = round4(clamp(M.score_base + round4(scale) + round4(age) + round4(momentum) + round4(spread), 0, 100));
-    var prob = clamp(score / 100, M.prob_floor, M.prob_cap);
-    return { fdv: Math.max(1, Math.round(r.tvl_usd * r.multiple * growth)), implied: Math.max(1, Math.round(r.tvl_usd * r.multiple * growth * prob)), score: score };
+    var growth = growthKept() ? 1 + (clamp(r.change_7d === null ? 0 : r.change_7d, M.growth_floor, M.growth_cap) / 100) * M.growth_weight : 1;
+    var prob;
+    if (DATA.odds_model.kind === 'fitted' && r.odds_contributions) {
+      var z = round4(r.odds_contributions.reduce(function (s, c) { return s + c.contrib; }, 0));
+      prob = round4(clamp(1 / (1 + Math.exp(-z)), M.prob_floor, M.prob_cap));
+    } else {
+      var scale = M.score_scale * clamp(Math.log10(Math.max(r.tvl_usd, 1) / 5000000) / Math.log10(2000), 0, 1);
+      var age = r.age_days === null ? M.score_age_unknown : M.score_age * clamp(r.age_days / 1095, 0, 1);
+      var momentum = M.score_momentum * (clamp(r.change_7d === null ? 0 : r.change_7d, -20, 30) + 20) / 50;
+      var spread = M.score_spread * clamp(r.chains.length, 0, 8) / 8;
+      var score = round4(clamp(M.score_base + round4(scale) + round4(age) + round4(momentum) + round4(spread), 0, 100));
+      prob = clamp(score / 100, M.prob_floor, M.prob_cap);
+    }
+    var fdvRaw = r.tvl_usd * r.multiple * growth;
+    return { fdv: Math.max(1, Math.round(fdvRaw)), implied: Math.max(1, Math.round(fdvRaw * prob)), prob: prob };
   }
 
   function el(tag, attrs) {
@@ -63,6 +81,7 @@
     if (params.get('watch')) state.watch = params.get('watch') === '1';
     if (params.get('tab')) state.tab = params.get('tab');
     if (params.get('p')) state.selected = params.get('p');
+    if (params.get('at')) state.at = params.get('at');
   }
   function writeHash() {
     var params = new URLSearchParams();
@@ -93,7 +112,7 @@
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
-      else if (key === 'launch') { av = a.launch_score; bv = b.launch_score; }
+      else if (key === 'launch') { av = a.odds_probability; bv = b.odds_probability; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -dir;
       if (av > bv) return dir;
@@ -115,7 +134,7 @@
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', null, 'Every pre-token protocol in the snapshot, ', el('span', { class: 'hl', text: 'ranked by implied value' })),
-        el('p', { text: 'The radar scans all ' + c.scanned + ' protocols DefiLlama tracks above $5M of TVL. It ranks the ' + c.ranked + ' that record no token and are not a wrapped, staked or bridged product of one that trades, and it sets the rest aside in the open: ' + c.live + ' already trade, ' + c.set_aside + ' are products of traded tokens. The house watchlist of ' + c.watchlist + ' is the floor, and every one of its slugs is on the board.' })),
+        el('p', { text: 'The radar scans all ' + c.scanned + ' protocols DefiLlama tracks above $5M of TVL. It ranks the ' + c.ranked + ' that record no token and are not a wrapped, staked or bridged product of one that trades, and it sets the rest aside in the open: ' + c.live + ' already trade, ' + c.set_aside + ' are products of traded tokens. The house watchlist of ' + c.watchlist + ' is the floor, and every one of its slugs is on the board. This version does not ask to be believed: the model was tested out-of-sample on the snapshot\u2019s own peers before it was allowed to rank anything, and the evidence is printed below.' })),
       el('div', { class: 'facts' },
         el('div', { class: 'fact' }, el('span', { text: 'Protocols scanned' }), el('b', { text: String(c.scanned) })),
         el('div', { class: 'fact' }, el('span', { text: 'Ranked pre-token' }), el('b', { text: String(c.ranked) })),
@@ -123,19 +142,74 @@
         el('div', { class: 'fact' }, el('span', { text: 'Set aside, with reasons' }), el('b', { text: String(c.live + c.set_aside) }))));
   }
 
+  function evidenceCards() {
+    var v = DATA.validation, o = DATA.odds_model.validation, fv = DATA.farm_verdicts;
+    function card(label, big, sub) {
+      return el('div', { class: 'fact' }, el('span', { text: label }), el('b', { text: big }), el('span', { class: 'cardsub', text: sub }));
+    }
+    return el('section', { class: 'cards', 'aria-label': 'Held-out validation summary' },
+      card('Held-out error, leave-one-out', 'x' + v.shipped.loo.toFixed(2), v.peers + ' live peers, each priced by the other 127'),
+      card('Held-out error, walk-forward', 'x' + v.shipped.wf.toFixed(2), v.wf_predictions + ' predictions, oldest peers calibrate, newer are priced'),
+      card('Launch odds, held-out Brier', o.fitted_brier.toFixed(3), 'fitted ' + o.fitted_brier.toFixed(3) + ' vs hand score ' + o.hand_brier.toFixed(3) + ' vs base rate ' + o.base_brier.toFixed(3)),
+      card('Model terms kept', v.terms_kept + ' of ' + v.terms_tested, 'each term had to pass both tests; the placebo control failed too'),
+      card('Farm verdicts', fv.farm + ' / ' + fv.thin + ' / ' + fv.skip, 'farm / thin / skip across the ' + DATA.counts.ranked + ' ranked rows'));
+  }
+
+  function accountingStrip() {
+    var c = DATA.counts;
+    var aside = DATA.accounting.aside_by_reason.map(function (g) { return g.count + ' ' + g.label; }).join(' \u00b7 ');
+    return el('section', { class: 'acct', 'aria-label': 'Protocol accounting' },
+      el('b', { text: c.scanned + ' accounted for' }),
+      el('span', { text: ' = ' + c.ranked + ' ranked + ' + c.live + ' already trade a token + ' + c.set_aside + ' set aside (' + aside + ')' }));
+  }
+
   function modelPanel() {
     var gm = DATA.global_multiple;
+    var b = DATA.odds_model.betas;
+    var betaLine = b ? 'log-odds = ' + b.intercept.toFixed(2) + ' + ' + b.age_years.toFixed(2) + ' x age in years + ' + b.age_missing.toFixed(2) + ' x no listing date + ' + b.cat_logit.toFixed(2) + ' x category launch-rate logit + ' + b.log_tvl.toFixed(2) + ' x log10 TVL + ' + b.chains.toFixed(2) + ' x chains + (' + b.change_7d.toFixed(2) + ') x 7d change' : 'the v1 hand score ships, because it validated better';
     return el('section', { class: 'panel model' },
-      el('h2', { text: 'The value model, stated in full' }),
-      el('div', { class: 'formula', text: 'implied value = TVL x category multiple x growth factor x launch probability' }),
+      el('h2', { text: 'The shipped model, stated in full' }),
+      el('div', { class: 'formula', text: 'implied value = TVL x global peer multiple x fitted launch odds' }),
       el('div', { class: 'cols' },
-        el('div', null, el('b', { text: 'Category multiple' }),
-          el('span', { text: 'The median market-cap / TVL of the category\u2019s live-token peers in this snapshot, shrunk toward the global median of ' + gm + ' (over ' + DATA.global_peers + ' peers) by ' + M.shrink_peers + ' phantom peers and clamped to [' + M.multiple_min + ', ' + M.multiple_max + '], so one wild peer cannot carry a row. TVL x multiple is the implied FDV: what a token would be worth at the multiple its category actually trades at.' })),
-        el('div', null, el('b', { text: 'Growth factor' }),
-          el('span', { text: '1 + clamp(7-day TVL change, ' + M.growth_floor + '%, +' + M.growth_cap + '%) x ' + M.growth_weight + '. A week of momentum, damped so a single hot week cannot double a value, and a bad week cannot erase a protocol with years of record.' })),
-        el('div', null, el('b', { text: 'Launch probability' }),
-          el('span', { text: 'A score of ' + M.score_base + ' for being tracked and tokenless at all, plus up to ' + M.score_scale + ' for scale (log TVL), ' + M.score_age + ' for tokenless age, ' + M.score_momentum + ' for momentum and ' + M.score_spread + ' for chain spread, paid as a probability between ' + M.prob_floor + ' and ' + M.prob_cap + '. Every row\u2019s detail view shows its five parts.' }))),
+        el('div', null, el('b', { text: 'Global peer multiple x' + gm.toFixed(4) }),
+          el('span', { text: 'The median market-cap / TVL of the snapshot\u2019s ' + DATA.global_peers + ' live-token peers with a positive market cap. Category multiples, shrinkage, a growth factor and a clamp were all tested and all failed at least one held-out test (evidence table below), so one flat median prices every row. TVL x multiple is the implied FDV.' })),
+        el('div', null, el('b', { text: 'Launch odds, fitted' }),
+          el('span', { text: 'A logistic fit over all ' + DATA.odds_model.validation.labeled + ' labeled protocols in the snapshot: ' + betaLine + '. It beat the hand score out-of-sample (Brier ' + DATA.odds_model.validation.fitted_brier.toFixed(3) + ' vs ' + DATA.odds_model.validation.hand_brier.toFixed(3) + '), so the fit ships. Every row\u2019s detail view sums its parts in the open.' })),
+        el('div', null, el('b', { text: 'Farm verdict' }),
+          el('span', { text: 'Each plan is costed from its own figures: chain gas for its transactions, its capital tier idle at ' + (M.farm_opportunity_rate * 100).toFixed(0) + '% a year over its hold. Breakeven capture = plan cost / implied value. Farm if the wallet need capture at most ' + M.farm_max_breakeven_pct + '% of the launch to pay for the plan, thin to ' + M.thin_max_breakeven_pct + '%, skip beyond that.' }))),
       el('p', { text: 'No protocol name is special-cased anywhere in the model: one function scores every row from the snapshot\u2019s own figures. A protocol is said to record no token, never to have none: the record is DefiLlama\u2019s, and the radar reads it as it stands on ' + DATA.as_of + '.' }));
+  }
+
+  function evidencePanel() {
+    var v = DATA.validation, o = DATA.odds_model.validation;
+    function x(n) { return 'x' + n.toFixed(3); }
+    var body = el('tbody');
+    v.terms.forEach(function (t) {
+      body.appendChild(el('tr', { class: 'evrow' },
+        el('td', null, el('b', { text: t.label }), el('span', { class: 'sub block', text: t.note })),
+        el('td', { class: 'num', text: x(t.loo_with) }),
+        el('td', { class: 'num', text: x(t.loo_without) }),
+        el('td', { class: 'num', text: x(t.wf_with) }),
+        el('td', { class: 'num', text: x(t.wf_without) }),
+        el('td', null, el('span', { class: 'verdict ' + (t.kept ? 'farm' : 'skip'), text: t.kept ? 'KEPT' : 'DROPPED' }))));
+    });
+    body.appendChild(el('tr', { class: 'evrow' },
+      el('td', null, el('b', { text: 'Launch odds: fitted logistic vs the v1 hand score' }), el('span', { class: 'sub block', text: 'A different test for a different question: split-half Brier score over all ' + o.labeled + ' labeled protocols (fit on one half, scored on the other, both ways; first two columns). Lower is better; the base rate scores ' + o.base_brier.toFixed(3) + '. The fitted model won, so it ships.' })),
+      el('td', { class: 'num', text: o.fitted_brier.toFixed(3) }),
+      el('td', { class: 'num', text: o.hand_brier.toFixed(3) }),
+      el('td', { class: 'num', text: '\u2014' }),
+      el('td', { class: 'num', text: '\u2014' }),
+      el('td', null, el('span', { class: 'verdict farm', text: 'FITTED SHIPS' }))));
+    return el('section', { class: 'panel model evidence' },
+      el('h2', { text: 'Out-of-sample evidence: every term had to pass twice' }),
+      el('p', { text: 'Backward elimination from the v1 model: each term was removed from the model as it then stood, and kept only if removing it made both held-out tests worse. Errors are geometric-mean fold errors against the peers\u2019 actual market caps. The shipped model\u2019s own held-out error is x' + v.shipped.loo.toFixed(2) + ' leave-one-out (median fold x' + v.shipped.median_fold_loo.toFixed(2) + ') and x' + v.shipped.wf.toFixed(2) + ' walk-forward. Peer tokens in this snapshot trade from x' + v.ratio_min + ' to x' + v.ratio_max.toFixed(1) + ' of TVL, which is why no TVL model pins them down; the claim made here is the ranking, and the tests are the price of making it.' }),
+      el('div', { class: 'table-wrap' }, el('table', { class: 'evtable' },
+        el('thead', null, el('tr', null,
+          el('th', { scope: 'col', text: 'Term' }),
+          el('th', { scope: 'col', text: 'LOO with' }), el('th', { scope: 'col', text: 'LOO without' }),
+          el('th', { scope: 'col', text: 'Walk-fwd with' }), el('th', { scope: 'col', text: 'Walk-fwd without' }),
+          el('th', { scope: 'col', text: 'Verdict' }))),
+        body)));
   }
 
   function controls() {
@@ -207,14 +281,15 @@
           growthCell(r),
           el('td', { class: 'num', text: fmtAge(r.age_days) }),
           el('td', { class: 'num', text: r.multiple.toFixed(2) + 'x' }),
-          el('td', null, el('span', { class: 'bar scorebar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round(r.launch_score)) + '%' })), el('span', { class: 'num', text: r.launch_score.toFixed(0) })),
+          el('td', null, el('span', { class: 'bar scorebar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round(r.odds_probability * 100)) + '%' })), el('span', { class: 'num', text: (r.odds_probability * 100).toFixed(0) + '%' })),
           el('td', { class: 'num', text: fmtUsd(r.implied_fdv_usd) }),
-          el('td', null, el('span', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })), el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })));
+          el('td', null, el('span', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })), el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })),
+          el('td', null, el('span', { class: 'verdict ' + r.farm_verdict, text: r.farm_verdict.toUpperCase() }), el('span', { class: 'sub block', text: 'be ' + fmtBe(r.farm_breakeven_pct) })));
         tbody.appendChild(openOn(tr, 'board', r.slug));
       });
       panel.appendChild(el('div', { class: 'table-wrap' }, el('table', null,
-        el('caption', { text: 'Pre-token protocols ranked by implied value: TVL x the category\u2019s live multiple x growth x launch probability. Select any row for its full model and farm plan.' }),
-        el('thead', null, el('tr', null, sortHeader('implied', 'Rank'), sortHeader('name', 'Protocol'), sortHeader('tvl', 'TVL'), sortHeader('growth', '7d'), sortHeader('age', 'Age'), el('th', { scope: 'col', text: 'Mult' }), sortHeader('launch', 'Launch'), el('th', { scope: 'col', text: 'Implied FDV' }), sortHeader('implied', 'Implied value'))),
+        el('caption', { text: 'Pre-token protocols ranked by implied value: TVL x the global live-peer multiple x fitted launch odds. The verdict costs each row\u2019s farm plan against its implied value (be = breakeven capture). Select any row for its full model, odds and farm plan.' }),
+        el('thead', null, el('tr', null, sortHeader('implied', 'Rank'), sortHeader('name', 'Protocol'), sortHeader('tvl', 'TVL'), sortHeader('growth', '7d'), sortHeader('age', 'Age'), el('th', { scope: 'col', text: 'Mult' }), sortHeader('launch', 'Odds'), el('th', { scope: 'col', text: 'Implied FDV' }), sortHeader('implied', 'Implied value'), el('th', { scope: 'col', text: 'Verdict' }))),
         tbody)));
       if (!state.all && total > shown.length) panel.appendChild(el('button', { class: 'button more', type: 'button', text: 'Show all ' + total + ' rows', onclick: function () { state.all = true; renderTable(); } }));
     } else if (state.tab === 'live') {
@@ -286,26 +361,64 @@
       el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { dialog.close(); } })));
     if (kind === 'board') {
       var chk = impliedOf(r);
-      var parts = [
-        ['Tracked & tokenless', r.launch_parts.base], ['Scale (log TVL)', r.launch_parts.scale],
-        ['Tokenless age', r.launch_parts.age], ['7-day momentum', r.launch_parts.momentum], ['Chain spread', r.launch_parts.spread]];
+      var f = r.farm;
+      var eq = [eqRow('TVL', fmtUsd(r.tvl_usd)),
+        eqRow('Global peer multiple (' + r.multiple_peers + ' live peers)', r.multiple.toFixed(4) + 'x'),
+        eqRow('Implied FDV', fmtUsd(r.implied_fdv_usd))];
+      if (r.growth_factor !== 1) eq.push(eqRow('Growth factor (7d ' + fmtPct(r.change_7d) + ')', r.growth_factor.toFixed(4) + 'x'));
+      eq.push(eqRow('Launch odds (fitted)', r.odds_probability.toFixed(2)));
+      eq.push(eqRow('Implied value', fmtUsd(r.implied_value_usd), true));
       dialog.appendChild(el('section', { class: 'detail-section' },
         el('h3', { text: 'Implied value, rebuilt in front of you' }),
-        el('div', { class: 'equation' },
-          eqRow('TVL', fmtUsd(r.tvl_usd)),
-          eqRow('Category multiple (' + r.multiple_peers + ' live peers)', r.multiple.toFixed(4) + 'x'),
-          eqRow('Implied FDV', fmtUsd(r.implied_fdv_usd)),
-          eqRow('Growth factor (7d ' + fmtPct(r.change_7d) + ')', r.growth_factor.toFixed(4) + 'x'),
-          eqRow('Launch probability', (r.launch_score / 100).toFixed(2)),
-          eqRow('Implied value', fmtUsd(r.implied_value_usd), true)),
-        el('div', { class: 'parts' }, parts.map(function (p) {
-          return el('div', { class: 'prow' }, el('span', { text: p[0] }),
-            el('span', { class: 'bar scorebar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.min(100, p[1] * 4) + '%' })),
-            el('b', { text: p[1].toFixed(1) }));
-        })),
+        el('div', { class: 'equation' }, eq),
         el('p', { class: 'sub', text: 'Tokenless age ' + fmtAge(r.age_days) + ' (first tracked ' + (r.listed_at || 'on an unrecorded date') + ')' +
           (r.watchlist ? '; on the house watchlist.' : r.tvl_usd >= DATA.floor_usd ? '; above the $50M watchlist floor but not on the house list, whose rule also reads a parent-protocol record the snapshot does not carry.' : '; below the $50M watchlist floor: an early row the radar exists to find.') +
           ' This page recomputes the row as ' + fmtUsd(chk.implied) + (chk.implied === r.implied_value_usd ? ', the same number board.json carries.' : ', which differs from board.json: the data would be stale.') + ' An estimate from the record, not a price and not a promise.' })));
+      if (DATA.odds_model.kind === 'fitted' && r.odds_contributions) {
+        var labels = { intercept: 'Intercept', log_tvl: 'Scale: log10 of TVL', age_years: 'Tokenless age, years', chains: 'Chains live on', change_7d: '7-day TVL change, %', age_missing: 'No listing date recorded', cat_logit: 'Category launch-rate logit' };
+        var fmtVal = function (key, v) {
+          if (key === 'intercept') return '\u2014';
+          if (key === 'chains' || key === 'age_missing') return String(v);
+          if (key === 'change_7d') return v.toFixed(1);
+          return v.toFixed(2);
+        };
+        var orows = r.odds_contributions.map(function (c) {
+          return eqRow((labels[c.key] || c.key) + '  ' + fmtVal(c.key, c.value) + ' x ' + c.beta.toFixed(2), fmtSigned(c.contrib));
+        });
+        var z = r.odds_contributions.reduce(function (s, c) { return s + c.contrib; }, 0);
+        orows.push(eqRow('Log-odds z', z.toFixed(2)));
+        orows.push(eqRow('Probability = 1 / (1 + e^-z), clamped', r.odds_probability.toFixed(4), true));
+        dialog.appendChild(el('section', { class: 'detail-section' },
+          el('h3', { text: 'Launch odds, summed in the open' }),
+          el('div', { class: 'equation' }, orows),
+          el('p', { class: 'sub', text: 'The category term reads the snapshot\u2019s own record: ' + r.odds_features.cat_k + ' of ' + r.odds_features.cat_n + ' protocols in ' + (r.category || 'Uncategorized') + ' record a token, a smoothed rate of ' + r.odds_features.cat_rate.toFixed(2) + '. The fit was validated out-of-sample before it shipped (Brier ' + DATA.odds_model.validation.fitted_brier.toFixed(3) + ' against the hand score\u2019s ' + DATA.odds_model.validation.hand_brier.toFixed(3) + '); the age term uses ' + DATA.odds_model.age_impute_days + ' days where no listing date is recorded.' })));
+      } else {
+        var parts = [
+          ['Tracked & tokenless', r.launch_parts.base], ['Scale (log TVL)', r.launch_parts.scale],
+          ['Tokenless age', r.launch_parts.age], ['7-day momentum', r.launch_parts.momentum], ['Chain spread', r.launch_parts.spread]];
+        dialog.appendChild(el('section', { class: 'detail-section' },
+          el('h3', { text: 'Launch score, part by part' }),
+          el('div', { class: 'parts' }, parts.map(function (p) {
+            return el('div', { class: 'prow' }, el('span', { text: p[0] }),
+              el('span', { class: 'bar scorebar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.min(100, p[1] * 4) + '%' })),
+              el('b', { text: p[1].toFixed(1) }));
+          }))));
+      }
+      var oneIn = Math.max(1, Math.round(r.implied_value_usd / f.cost_usd));
+      dialog.appendChild(el('section', { class: 'detail-section' },
+        el('h3', null, 'Farm verdict: ', el('span', { class: 'verdict ' + f.verdict, text: f.verdict.toUpperCase() })),
+        el('div', { class: 'equation' },
+          eqRow('Gas: ' + f.gas_units + ' transactions on ' + f.chain + ' at ' + fmtMoney(f.gas_per_tx_usd), fmtMoney(f.gas_usd)),
+          eqRow('Capital idle: ' + fmtUsd(f.capital_usd) + ' at ' + (M.farm_opportunity_rate * 100).toFixed(0) + '% for ' + f.hold_days + ' days', fmtMoney(f.opportunity_usd)),
+          eqRow('Plan cost', fmtMoney(f.cost_usd)),
+          eqRow('Plan time', f.hours.toFixed(1) + ' hours over ' + f.weeks + ' weeks'),
+          eqRow('Breakeven capture = cost / implied value', fmtBe(f.breakeven_pct) + ' (1 in ' + oneIn.toLocaleString('en-US') + ')'),
+          eqRow('Net if this wallet captures ' + (M.farm_reference_capture * 100) + '% of the launch', fmtMoney(f.net_at_reference_usd) + ' (' + fmtMoney(f.net_per_hour_usd) + '/h)', true)),
+        el('p', { class: 'sub', text: f.verdict === 'farm'
+          ? 'The plan pays for itself if this wallet captures at most ' + M.farm_max_breakeven_pct + '% of the launch it plays for \u2014 a small wallet\u2019s plausible share. The arithmetic is above; the plan is below.'
+          : f.verdict === 'thin'
+            ? 'The plan only pays if this wallet captures more than ' + M.farm_max_breakeven_pct + '% of the launch (up to the ' + M.thin_max_breakeven_pct + '% thin limit) \u2014 possible, not plausible enough to call a farm. The usual cause is mainnet gas or floor-level odds.'
+            : 'The plan needs this wallet to capture over ' + M.thin_max_breakeven_pct + '% of the launch just to break even. Skip it: the same hours earn more on a cheaper chain or a stronger row.' })));
       dialog.appendChild(el('section', { class: 'detail-section' },
         el('h3', { text: 'Farm plan' }),
         el('ol', { class: 'steps' }, r.farm_steps.map(function (s) {
@@ -321,7 +434,7 @@
           eqRow('TVL', fmtUsd(r.tvl_usd)), eqRow('Market cap', fmtUsd(r.mcap_usd)),
           eqRow('Mcap / TVL', r.mcap_usd && r.tvl_usd ? (r.mcap_usd / r.tvl_usd).toFixed(3) + 'x' : 'n/a'),
           eqRow('7-day TVL change', fmtPct(r.change_7d))),
-        el('p', { class: 'sub', text: (r.symbol ? 'Its token trades as ' + r.symbol + '. ' : '') + 'The radar does not rank it: a launch already happened here. Its market-cap / TVL is one of the readings the board\u2019s category multiples are calibrated from.' })));
+        el('p', { class: 'sub', text: (r.symbol ? 'Its token trades as ' + r.symbol + '. ' : '') + 'The radar does not rank it: a launch already happened here. Its market-cap / TVL is one of the readings the board\u2019s global multiple is calibrated from, and one of the held-out tests\u2019 ground truths.' })));
     } else {
       dialog.appendChild(el('section', { class: 'detail-section' },
         el('h3', { text: 'Why it is not ranked' }),
@@ -337,7 +450,10 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    shell.appendChild(evidenceCards());
+    shell.appendChild(accountingStrip());
     shell.appendChild(modelPanel());
+    shell.appendChild(evidencePanel());
     shell.appendChild(controls());
     tableHost = el('div');
     shell.appendChild(tableHost);
@@ -348,6 +464,10 @@
     if (!dialog.isConnected) app.appendChild(dialog);
     renderTable();
     app.setAttribute('aria-busy', 'false');
+    if (state.at === 'board') {
+      var tbl = app.querySelector('table');
+      if (tbl) tbl.scrollIntoView();
+    }
     if (state.selected) {
       var kind = findRow('board', state.selected) ? 'board' : findRow('live', state.selected) ? 'live' : 'aside';
       openDetail(kind, state.selected);

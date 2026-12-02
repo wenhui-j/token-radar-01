@@ -63,7 +63,7 @@ button, input, select { font: inherit; color: inherit; }
 
 /* table */
 .table-wrap { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; min-width: 880px; }
+table { border-collapse: collapse; width: 100%; min-width: 1040px; }
 caption { text-align: left; padding: 12px 16px 4px; color: var(--muted); font-size: 12px; }
 th, td { padding: 8px 10px; border-top: 1px solid var(--line); text-align: left; vertical-align: middle; white-space: nowrap; }
 thead th { border-top: 0; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .6px; font-weight: 600; }
@@ -106,9 +106,28 @@ ol.steps { margin: 6px 0 0; padding-left: 20px; }
 ol.steps li { margin-bottom: 10px; }
 ol.steps b { display: block; font-weight: 500; }
 ol.steps .cost { color: var(--accent); font-size: 12px; font-family: var(--mono); }
+/* v2 cover: validation cards, accounting strip, evidence table, verdicts */
+.cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 14px; }
+.cards .fact b { font-size: 17px; }
+.fact .cardsub { display: block; color: var(--faint); font-size: 11px; text-transform: none; letter-spacing: 0; margin-top: 2px; }
+.acct { margin-top: 10px; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 12.5px; color: var(--muted); }
+.acct b { color: var(--accent); font-family: var(--mono); font-weight: 600; }
+.evidence .evtable { min-width: 720px; }
+.evidence .evtable td { white-space: normal; }
+.evidence .evtable td.num, .evidence .evtable th { white-space: nowrap; }
+.evidence td b { font-size: 13px; }
+.sub.block { display: block; margin-top: 2px; }
+.evrow .sub { max-width: 46ch; }
+.verdict { display: inline-block; position: static; left: auto; top: auto; font-size: 10px; font-weight: 700; letter-spacing: .6px; border-radius: 4px; padding: 2px 6px; }
+.verdict.farm { background: var(--green); color: #0a1410; }
+.verdict.thin { background: var(--accent); color: #14100a; }
+.verdict.skip { background: var(--red); color: #fff; }
+h3 .verdict { vertical-align: 2px; margin-left: 4px; }
+
 @media (max-width: 760px) {
   .lede { grid-template-columns: 1fr; }
   .model .cols { grid-template-columns: 1fr; }
   .equation { grid-template-columns: 1fr; }
   .top-meta { display: none; }
+  .cards { grid-template-columns: 1fr 1fr; }
 }
