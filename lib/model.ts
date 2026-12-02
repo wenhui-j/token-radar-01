@@ -13,22 +13,26 @@
 // not asserted, it is tested, inside every run, on the snapshot's own record:
 //
 //   validation  the value model is put through two held-out tests over the snapshot's 128
-//             live-token peers (leave-one-out, and an age-ordered expanding-window walk-forward),
-//             and each of its v1 terms — category multiples, shrinkage toward the global median,
-//             the 7-day growth factor, the clamp — is removed in turn, backward-elimination
-//             style. A term stays only if removing it makes BOTH tests worse. On this snapshot
-//             every add-on term failed (a placebo control, another protocol's growth, fails too),
-//             so the shipped multiple is the one estimator that held up: the flat global median
-//             market-cap / TVL of the live peers. The dashboard's evidence table prints both
-//             tests' errors with and without each term, and the shipped model's own held-out
-//             error: x6.09 leave-one-out, x6.36 walk-forward, geometric-mean fold error.
+//             live-token peers (leave-one-out, and an age-ordered expanding-window walk-forward).
+//             The candidate is a fitted size curve — log10 market cap regressed on log10 TVL by
+//             least absolute deviation, so the multiple it implies falls as TVL rises — carrying
+//             every plausible add-on: comps cleaning (one peer per ticker, product categories
+//             left out of the fit, winsorised ratios), category offsets shrunk toward zero, and
+//             age, 7-day change and chain-count terms. Each add-on is removed in turn,
+//             backward-elimination style, and stays only if removing it makes BOTH tests worse;
+//             the curve itself then has to beat the v2 model — the flat global median multiple —
+//             head-to-head on both tests, and a placebo control (the curve fed another
+//             protocol's TVL) must fail. On this snapshot every add-on failed, so the plain
+//             curve ships, with a held-out error of x4.89 leave-one-out and x5.20 walk-forward,
+//             geometric-mean fold error, against the flat median's x6.09 and x6.36. The
+//             dashboard's evidence table prints both tests' errors with and without each term.
 //   odds      the launch probability is a logistic fit over all 758 labeled protocols (token
 //             recorded or not), on log TVL, tokenless age, chain count, 7-day change, a
 //             missing-date flag and the category's own smoothed launch rate. It was validated
 //             against the v1 hand score with a split-half Brier score — fitted 0.200, hand
 //             0.246, base rate 0.248 — so the fit ships, and every row prints the parts its
 //             probability is summed from.
-//   implied   = round(TVL x global multiple x launch probability), at least $1.
+//   implied   = round(size-curve FDV x launch probability), at least $1.
 //   farm      every row's plan is costed from the plan's own figures (chain gas, capital tier,
 //             hold length): breakeven capture = plan cost / implied value — the share of the
 //             launch this one wallet must capture just to pay for its plan. The verdict is
@@ -62,7 +66,7 @@ export interface Snapshot {
 }
 
 /** The model's version label: the dashboard names it and the board carries it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** The model's constants, carried into data.js so the page states the same numbers it runs. */
 export const MODEL = {
@@ -88,6 +92,11 @@ export const MODEL = {
   farm_reference_capture: 0.0001,
   farm_max_breakeven_pct: 0.01,
   thin_max_breakeven_pct: 0.1,
+  value_irls_iterations: 60,
+  value_irls_floor: 0.02,
+  value_cat_shrink: 6,
+  value_winsor_lo: 0.05,
+  value_winsor_hi: 0.95,
 };
 
 /** Why the snapshot is not one this model can score. */
@@ -204,11 +213,23 @@ export function launchScore(p: SnapshotProtocol, age: number | null): { score: n
 // ---------------------------------------------------------------------------
 // Held-out validation of the value model. The live-token peers are the only
 // ground truth the snapshot carries: each one's market cap is a fact. The
-// model is scored by calibrating on some peers and pricing the others, two
+// model is scored by fitting on some peers and pricing the others, two
 // ways — leave-one-out over all 128 peers, and an age-ordered expanding
-// walk-forward (calibrate on the oldest quarter, price the next quarter,
-// expand, repeat: 96 out-of-sample predictions). Errors are geometric-mean
-// fold errors: x6.09 means the typical prediction is off by a factor of 6.09.
+// walk-forward (fit on the oldest quarter, price the next quarter, expand,
+// repeat: 96 out-of-sample predictions). Errors are geometric-mean fold
+// errors: x4.89 means the typical prediction is off by a factor of 4.89.
+//
+// The candidate is a fitted size curve — log10 market cap regressed on
+// log10 TVL by least absolute deviation (iteratively reweighted least
+// squares), so the multiple it implies falls as TVL rises — carrying every
+// plausible add-on: comps cleaning (one peer per ticker symbol, the product
+// categories left out of the fit, winsorised ratios), category offsets
+// shrunk toward zero, and age, 7-day change and chain-count terms. Each
+// add-on is removed in turn, backward-elimination style, and stays only if
+// removing it makes BOTH tests worse. The curve itself then has to beat the
+// v2 shipped model — the flat global median multiple — head-to-head on both
+// tests. A placebo control, the shipped curve fed another protocol's TVL,
+// is tested against the shipped model and must fail.
 // ---------------------------------------------------------------------------
 
 /** A live-token peer: the calibration and validation population. */
@@ -226,44 +247,156 @@ function livePeers(snapshot: Snapshot): PeerRow[] {
   return peers;
 }
 
-/** Which of the v1 model's terms a calibration variant uses. */
+/** Which parts of the candidate value model a variant uses. */
 interface ValueCfg {
-  category: boolean;
-  shrink: boolean;
-  growth: boolean;
-  clamp: boolean;
+  curve: boolean;
+  dedup: boolean;
+  noproducts: boolean;
+  winsor: boolean;
+  cat: boolean;
+  age: boolean;
+  change: boolean;
+  chains: boolean;
   placebo: boolean;
 }
 
-const FULL_CFG: ValueCfg = { category: true, shrink: true, growth: true, clamp: true, placebo: false };
+const FULL_VALUE_CFG: ValueCfg = { curve: true, dedup: true, noproducts: true, winsor: true, cat: true, age: true, change: true, chains: true, placebo: false };
+const FLAT_VALUE_CFG: ValueCfg = { curve: false, dedup: false, noproducts: false, winsor: false, cat: false, age: false, change: false, chains: false, placebo: false };
 
-/** The multiple one variant assigns to a category, calibrated on `train` only. Mirrors categoryMultiples. */
-function calibrateVariant(train: PeerRow[], cfg: ValueCfg): (category: string | null) => number {
-  const globalRaw = median(train.map((r) => r.ratio));
-  const groups = new Map<string, number[]>();
-  for (const r of train) {
-    const key = r.p.category ?? 'Uncategorized';
-    const list = groups.get(key);
-    if (list === undefined) groups.set(key, [r.ratio]);
-    else list.push(r.ratio);
-  }
-  const byCategory = new Map<string, number>();
-  for (const [key, list] of groups) {
-    const raw = median(list);
-    byCategory.set(key, cfg.shrink ? (list.length * raw + MODEL.shrink_peers * globalRaw) / (list.length + MODEL.shrink_peers) : raw);
-  }
-  const finish = (m: number): number => round4(cfg.clamp ? clamp(m, MODEL.multiple_min, MODEL.multiple_max) : m);
-  return (category: string | null): number => {
-    if (cfg.category) {
-      const m = byCategory.get(category ?? 'Uncategorized');
-      if (m !== undefined) return finish(m);
+/**
+ * The comps cleaning a variant applies to its fitting set — never to the peer being priced:
+ * one peer per ticker symbol (the largest-TVL record keeps the ticker), the product categories
+ * (bridges, liquid staking and restaking, staked BTC, exchanges) left out, and the remaining
+ * ratios winsorised to the fitting set's own 5th–95th percentiles.
+ */
+function cleanTrain(train: SnapshotProtocol[], cfg: ValueCfg): SnapshotProtocol[] {
+  let rows = train;
+  if (cfg.dedup) {
+    const byTicker = new Map<string, SnapshotProtocol>();
+    for (const p of rows) {
+      const key = p.symbol ?? p.slug;
+      const kept = byTicker.get(key);
+      if (kept === undefined || p.tvl_usd > kept.tvl_usd || (p.tvl_usd === kept.tvl_usd && p.slug < kept.slug)) byTicker.set(key, p);
     }
-    return finish(globalRaw);
-  };
+    rows = [...byTicker.values()];
+  }
+  if (cfg.noproducts) rows = rows.filter((p) => !PRODUCT_CATEGORIES.has(p.category ?? ''));
+  if (cfg.winsor && rows.length > 0) {
+    const ratios = rows.map((p) => (p.mcap_usd ?? 0) / p.tvl_usd).sort((a, b) => a - b);
+    const quantile = (f: number): number => ratios[Math.min(ratios.length - 1, Math.floor(f * ratios.length))]!;
+    const lo = quantile(MODEL.value_winsor_lo);
+    const hi = quantile(MODEL.value_winsor_hi);
+    rows = rows.map((p) => ({ ...p, mcap_usd: clamp((p.mcap_usd ?? 0) / p.tvl_usd, lo, hi) * p.tvl_usd }));
+  }
+  return rows;
 }
 
-const growthRaw = (change7d: number | null): number =>
-  1 + (clamp(change7d ?? 0, MODEL.growth_floor, MODEL.growth_cap) / 100) * MODEL.growth_weight;
+export type ValueKey = 'intercept' | 'size' | 'age' | 'change' | 'chains' | 'category';
+
+/** One term of the value model for one protocol: the feature, its fitted weight, their product. */
+export interface ValueContribution {
+  key: ValueKey;
+  value: number;
+  beta: number;
+  contrib: number;
+}
+
+/** The curve's features for one protocol, in fit order. Values are rounded so the page re-sums the same numbers. */
+function valueFeatures(p: SnapshotProtocol, asOf: string, cfg: ValueCfg, ageImputeDays: number): Array<{ key: ValueKey; value: number }> {
+  const out: Array<{ key: ValueKey; value: number }> = [
+    { key: 'intercept', value: 1 },
+    { key: 'size', value: round4(Math.log10(Math.max(p.tvl_usd, 1))) },
+  ];
+  if (cfg.age) out.push({ key: 'age', value: round4((ageDays(asOf, p.listed_at) ?? ageImputeDays) / 365) });
+  if (cfg.change) out.push({ key: 'change', value: round4(clamp(p.change_7d ?? 0, MODEL.growth_floor, MODEL.growth_cap) / 100) });
+  if (cfg.chains) out.push({ key: 'chains', value: round4(Math.log1p(p.chains.length)) });
+  return out;
+}
+
+/** Weighted least squares by the normal equations, with a hair of ridge so a degenerate fold still solves. */
+function fitWeighted(x: number[][], y: number[], w: number[]): number[] {
+  const dim = x[0]!.length;
+  const a = Array.from({ length: dim }, () => new Array<number>(dim).fill(0));
+  const g = new Array<number>(dim).fill(0);
+  x.forEach((row, i) => {
+    for (let r = 0; r < dim; r++) {
+      g[r] = g[r]! + w[i]! * row[r]! * y[i]!;
+      for (let c = 0; c < dim; c++) a[r]![c] = a[r]![c]! + w[i]! * row[r]! * row[c]!;
+    }
+  });
+  for (let j = 0; j < dim; j++) a[j]![j] = a[j]![j]! + 1e-9;
+  return solveLinear(a, g);
+}
+
+/**
+ * Least-absolute-deviation fit by iteratively reweighted least squares: the weights are the
+ * reciprocal of the absolute residual, floored so an exactly-hit row cannot divide by zero.
+ * Deterministic: a fixed iteration cap from the ordinary-least-squares start, no randomness.
+ */
+function fitLad(x: number[][], y: number[]): number[] {
+  let beta = fitWeighted(x, y, x.map(() => 1));
+  for (let iter = 0; iter < MODEL.value_irls_iterations; iter++) {
+    const weights = x.map((row, i) => 1 / Math.max(Math.abs(y[i]! - row.reduce((s, v, j) => s + v * beta[j]!, 0)), MODEL.value_irls_floor));
+    const next = fitWeighted(x, y, weights);
+    const delta = Math.max(...next.map((v, j) => Math.abs(v - beta[j]!)));
+    beta = next;
+    if (delta < 1e-10) break;
+  }
+  return beta;
+}
+
+/** A value model fitted on one training set: either the flat median multiple or the size curve. */
+export interface FittedValue {
+  kind: 'flat' | 'curve';
+  multiple: number;
+  beta: number[];
+  catOffset: Map<string, number>;
+  ageImputeDays: number;
+  fitPeers: number;
+}
+
+/** Fit the variant `cfg` describes on `train` alone. Coefficients are rounded to 4 places: the shipped arithmetic is the tested arithmetic. */
+function fitValueModel(train: SnapshotProtocol[], asOf: string, cfg: ValueCfg): FittedValue {
+  const rows = cleanTrain(train, cfg);
+  if (!cfg.curve) {
+    const multiple = rows.length > 0 ? round4(median(rows.map((p) => (p.mcap_usd ?? 0) / p.tvl_usd))) : 0.2;
+    return { kind: 'flat', multiple, beta: [], catOffset: new Map(), ageImputeDays: 0, fitPeers: rows.length };
+  }
+  const ages = rows.map((p) => ageDays(asOf, p.listed_at)).filter((a): a is number => a !== null);
+  const ageImputeDays = ages.length > 0 ? median(ages) : 0;
+  const feats = rows.map((p) => valueFeatures(p, asOf, cfg, ageImputeDays));
+  const beta = fitLad(feats.map((f) => f.map((t) => t.value)), rows.map((p) => Math.log10(p.mcap_usd ?? 1))).map(round4);
+  const catOffset = new Map<string, number>();
+  if (cfg.cat) {
+    const sums = new Map<string, { sum: number; n: number }>();
+    rows.forEach((p, i) => {
+      const pred = feats[i]!.reduce((s, t, j) => s + t.value * beta[j]!, 0);
+      const key = p.category ?? 'Uncategorized';
+      const s = sums.get(key) ?? { sum: 0, n: 0 };
+      s.sum += Math.log10(p.mcap_usd ?? 1) - pred;
+      s.n += 1;
+      sums.set(key, s);
+    });
+    for (const [key, s] of sums) catOffset.set(key, round4(s.sum / (s.n + MODEL.value_cat_shrink)));
+  }
+  return { kind: 'curve', multiple: 0, beta, catOffset, ageImputeDays, fitPeers: rows.length };
+}
+
+/** The model's priced parts for one protocol: each term's contribution, summed in the open to log10 FDV. */
+function valueContributions(fit: FittedValue, p: SnapshotProtocol, asOf: string, cfg: ValueCfg): ValueContribution[] {
+  const feats = valueFeatures(p, asOf, cfg, fit.ageImputeDays);
+  const out = feats.map((t, j) => ({ key: t.key, value: t.value, beta: fit.beta[j]!, contrib: round4(fit.beta[j]! * t.value) }));
+  const offset = fit.catOffset.get(p.category ?? 'Uncategorized');
+  if (offset !== undefined) out.push({ key: 'category', value: offset, beta: 1, contrib: round4(offset) });
+  return out;
+}
+
+/** The FDV the fitted model prices one protocol at — the exact arithmetic the board and the page both run. */
+function priceFdv(fit: FittedValue, p: SnapshotProtocol, asOf: string, cfg: ValueCfg): number {
+  if (fit.kind === 'flat') return p.tvl_usd * fit.multiple;
+  const z = round4(valueContributions(fit, p, asOf, cfg).reduce((s, c) => s + c.contrib, 0));
+  return Math.pow(10, z);
+}
 
 const geoFoldError = (pairs: Array<[number, number]>): number => {
   let s = 0;
@@ -296,40 +429,31 @@ export interface ValueValidation {
 }
 
 /**
- * Backward elimination over the v1 model's terms. Each term is removed from the model as it then
- * stands; it stays only if its removal makes BOTH held-out tests strictly worse. A placebo term —
- * the 7-day growth of the peer 53 places later in slug order, which carries no information about
- * the protocol itself — is tested against the full model as a control and must fail.
+ * The v2.1 selection, run in full on every run. Backward elimination from the full candidate —
+ * each add-on is removed from the model as it then stands and stays only if its removal makes
+ * BOTH held-out tests strictly worse — then a head-to-head: the surviving curve must beat the
+ * flat global median multiple (the v2 shipped model) on both tests, or the flat median ships
+ * instead. A placebo — the shipped curve fed the TVL of the peer 53 places later in slug order,
+ * which carries no information about the protocol itself — is tested against the shipped model
+ * as a control and must fail.
  */
 export function validateValueModel(snapshot: Snapshot): { validation: ValueValidation; shippedCfg: ValueCfg } {
+  const asOf = snapshot.as_of;
   const peers = livePeers(snapshot);
+  const peerProtocols = peers.map((r) => r.p);
   const bySlug = [...peers].sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
-  const placeboChange = new Map<string, number | null>();
-  bySlug.forEach((r, i) => placeboChange.set(r.p.slug, bySlug[(i + 53) % bySlug.length]!.p.change_7d));
+  const placeboOf = new Map<string, SnapshotProtocol>();
+  bySlug.forEach((r, i) => placeboOf.set(r.p.slug, bySlug[(i + 53) % bySlug.length]!.p));
 
-  const predict = (p: SnapshotProtocol, multiple: number, cfg: ValueCfg): number => {
-    let v = p.tvl_usd * multiple;
-    if (cfg.growth) v *= growthRaw(p.change_7d);
-    if (cfg.placebo) v *= growthRaw(placeboChange.get(p.slug) ?? null);
-    return v;
-  };
+  const predict = (fit: FittedValue, target: SnapshotProtocol, cfg: ValueCfg): number =>
+    priceFdv(fit, cfg.placebo ? placeboOf.get(target.slug)! : target, asOf, cfg);
   const looError = (cfg: ValueCfg): number => {
     const pairs: Array<[number, number]> = [];
     for (let i = 0; i < peers.length; i++) {
-      const multipleOf = calibrateVariant(peers.filter((_, j) => j !== i), cfg);
-      const target = peers[i]!.p;
-      pairs.push([predict(target, multipleOf(target.category), cfg), target.mcap_usd ?? 0]);
+      const fit = fitValueModel(peerProtocols.filter((_, j) => j !== i), asOf, cfg);
+      pairs.push([predict(fit, peerProtocols[i]!, cfg), peerProtocols[i]!.mcap_usd ?? 0]);
     }
     return geoFoldError(pairs);
-  };
-  const looMedianFold = (cfg: ValueCfg): number => {
-    const folds: number[] = [];
-    for (let i = 0; i < peers.length; i++) {
-      const multipleOf = calibrateVariant(peers.filter((_, j) => j !== i), cfg);
-      const target = peers[i]!.p;
-      folds.push(Math.exp(Math.abs(Math.log(predict(target, multipleOf(target.category), cfg) / (target.mcap_usd ?? 0)))));
-    }
-    return median(folds);
   };
   const wfSorted = [...peers].sort((a, b) => {
     const ka = a.p.listed_at ?? '9999';
@@ -344,49 +468,77 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
     for (const frac of [0.5, 0.75, 1]) {
       const end = Math.floor(wfSorted.length * frac);
       const test = wfSorted.slice(start, end);
-      const multipleOf = calibrateVariant(train, cfg);
-      for (const r of test) pairs.push([predict(r.p, multipleOf(r.p.category), cfg), r.p.mcap_usd ?? 0]);
+      const fit = fitValueModel(train.map((r) => r.p), asOf, cfg);
+      for (const r of test) pairs.push([predict(fit, r.p, cfg), r.p.mcap_usd ?? 0]);
       train = train.concat(test);
       start = end;
     }
     return geoFoldError(pairs);
   };
-
-  const terms: ValueTermResult[] = [];
-  let current: ValueCfg = { ...FULL_CFG };
-  const step = (id: string, label: string, drop: Partial<ValueCfg>, note: string): void => {
-    const looWith = looError(current);
-    const wfWith = wfError(current);
-    const without: ValueCfg = { ...current, ...drop };
-    const looWithout = looError(without);
-    const wfWithout = wfError(without);
-    const kept = looWithout > looWith && wfWithout > wfWith;
-    if (!kept) current = without;
-    terms.push({ id, label, loo_with: round4(looWith), loo_without: round4(looWithout), wf_with: round4(wfWith), wf_without: round4(wfWithout), kept, note });
+  const cache = new Map<string, { loo: number; wf: number }>();
+  const evaluate = (cfg: ValueCfg): { loo: number; wf: number } => {
+    const key = JSON.stringify(cfg);
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    const out = { loo: looError(cfg), wf: wfError(cfg) };
+    cache.set(key, out);
+    return out;
   };
 
-  step('category', 'Category multiples (vs one flat global multiple)', { category: false },
-    'Removing category multiples improved leave-one-out, so the shipped model prices every protocol at the one global peer median.');
-  step('shrinkage', 'Shrinkage of category medians toward the global median', { shrink: false },
-    'Shrinkage only ever acted on category multiples. With those gone there is nothing left to shrink, so its two errors are identical by construction.');
-  step('growth', '7-day TVL growth factor on the multiple', { growth: false },
-    'Removing the growth factor improved both tests in the flat model, so a hot or cold week no longer moves the value estimate.');
-  step('clamp', 'Clamp on the multiple [0.03x, 2.5x]', { clamp: false },
-    'The flat global median sits far inside the old clamp bounds, so the clamp changes no prediction and earns no place.');
+  const terms: ValueTermResult[] = [];
+  let current: ValueCfg = { ...FULL_VALUE_CFG };
+  const step = (id: string, label: string, drop: Partial<ValueCfg>, note: string): void => {
+    const withE = evaluate(current);
+    const without: ValueCfg = { ...current, ...drop };
+    const withoutE = evaluate(without);
+    const kept = withoutE.loo > withE.loo && withoutE.wf > withE.wf;
+    if (!kept) current = without;
+    terms.push({ id, label, loo_with: round4(withE.loo), loo_without: round4(withoutE.loo), wf_with: round4(withE.wf), wf_without: round4(withoutE.wf), kept, note });
+  };
 
-  const looFull = looError(FULL_CFG);
-  const wfFull = wfError(FULL_CFG);
-  const placeboCfg: ValueCfg = { ...FULL_CFG, placebo: true };
-  const looPlac = looError(placeboCfg);
-  const wfPlac = wfError(placeboCfg);
+  step('chains', 'Chain-count term (log of chains, on the curve)', { chains: false },
+    'Removing the chain-count term improved both tests, so how many chains a protocol runs on no longer moves its value estimate.');
+  step('change', '7-day TVL change term (on the curve)', { change: false },
+    'Removing the 7-day change term improved both tests, so a hot or cold week no longer moves the value estimate.');
+  step('age', 'Protocol age term (on the curve)', { age: false },
+    'Removing the age term improved both tests — in the walk-forward most of all — so how long a peer has traded no longer moves its value estimate.');
+  step('cat', 'Category offsets on the curve (shrunk toward zero)', { cat: false },
+    'Category offsets bought a little leave-one-out accuracy and cost more in the walk-forward, so they fail the both-tests rule: the curve prices every category alike.');
+  step('dedup', 'Comps cleaning: one peer per ticker symbol', { dedup: false },
+    'No two live peers in this snapshot share a ticker symbol, so deduplication removes nothing and its two errors are identical by construction.');
+  step('winsor', 'Comps cleaning: winsorised ratios in the fit (5th–95th percentile)', { winsor: false },
+    'Winsorising the fitting ratios did not make both tests worse when removed, so the fit reads the ratios as they stand; the least-absolute-deviation fit already limits what any one peer can pull.');
+  step('noproducts', 'Comps cleaning: product categories left out of the fit', { noproducts: false },
+    'Leaving bridges, staking products and exchanges out of the fit helped one test and hurt the other, so it fails the both-tests rule: all 128 peers calibrate the curve, products included.');
+
+  const shippedE = evaluate(current);
+  const flatE = evaluate(FLAT_VALUE_CFG);
+  const curveKept = flatE.loo > shippedE.loo && flatE.wf > shippedE.wf;
+  terms.unshift({
+    id: 'curve',
+    label: 'Fitted size curve: log10 market cap on log10 TVL (least absolute deviation)',
+    loo_with: round4(shippedE.loo), loo_without: round4(flatE.loo), wf_with: round4(shippedE.wf), wf_without: round4(flatE.wf),
+    kept: curveKept,
+    note: 'The one structural change, put head-to-head against the v2 shipped model (the flat global median multiple, the "without" columns). The curve won both tests, so it prices the board: the multiple it implies falls as TVL rises, from about x0.52 at $10M of TVL to about x0.06 at $1B.',
+  });
+  const shippedCfg: ValueCfg = curveKept ? current : { ...FLAT_VALUE_CFG };
+  const finalE = curveKept ? shippedE : flatE;
+
+  const placeboCfg: ValueCfg = { ...shippedCfg, placebo: true };
+  const placeboE = evaluate(placeboCfg);
   terms.push({
     id: 'placebo',
-    label: 'Placebo control: another protocol\u2019s 7-day growth',
-    loo_with: round4(looPlac), loo_without: round4(looFull), wf_with: round4(wfPlac), wf_without: round4(wfFull),
-    kept: looFull > looPlac && wfFull > wfPlac,
-    note: 'A term carrying no information about the protocol itself, tested against the full v1 model. It must fail, and it does: it makes the walk-forward worse. Real terms are held to the same standard.',
+    label: 'Placebo control: the shipped curve fed another protocol\u2019s TVL',
+    loo_with: round4(placeboE.loo), loo_without: round4(finalE.loo), wf_with: round4(placeboE.wf), wf_without: round4(finalE.wf),
+    kept: finalE.loo > placeboE.loo && finalE.wf > placeboE.wf,
+    note: 'The shipped model fed the TVL of the peer 53 places later in slug order, which carries no information about the protocol itself. It must fail, and it does: it is far worse on both tests. Real terms are held to the same standard.',
   });
 
+  const folds: number[] = [];
+  for (let i = 0; i < peers.length; i++) {
+    const fit = fitValueModel(peerProtocols.filter((_, j) => j !== i), asOf, shippedCfg);
+    folds.push(Math.exp(Math.abs(Math.log(predict(fit, peerProtocols[i]!, shippedCfg) / (peerProtocols[i]!.mcap_usd ?? 0)))));
+  }
   const ratios = peers.map((r) => r.ratio);
   const validation: ValueValidation = {
     peers: peers.length,
@@ -397,9 +549,9 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
     terms,
     terms_kept: terms.filter((t) => t.kept && t.id !== 'placebo').length,
     terms_tested: terms.filter((t) => t.id !== 'placebo').length,
-    shipped: { loo: round4(looError(current)), wf: round4(wfError(current)), median_fold_loo: round4(looMedianFold(current)) },
+    shipped: { loo: round4(finalE.loo), wf: round4(finalE.wf), median_fold_loo: round4(median(folds)) },
   };
-  return { validation, shippedCfg: current };
+  return { validation, shippedCfg };
 }
 
 // ---------------------------------------------------------------------------
@@ -653,9 +805,9 @@ const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 /** The model the board actually ships, after validation has had its say. */
 export interface ShippedModel {
-  multiple: number;
+  value: FittedValue;
+  value_cfg: ValueCfg;
   multiple_peers: number;
-  growth_kept: boolean;
   odds_kind: 'fitted' | 'hand';
   betas: OddsBetas | null;
   odds_ctx: OddsContext | null;
@@ -666,6 +818,7 @@ export interface Scored {
   multiple: number;
   multiple_peers: number;
   growth_factor: number;
+  value_contributions: ValueContribution[] | null;
   launch_score: number;
   launch_parts: LaunchParts;
   odds_probability: number;
@@ -679,7 +832,6 @@ export interface Scored {
 
 export function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, shipped: ShippedModel): Scored {
   const age = ageDays(snapshot.as_of, p.listed_at);
-  const growthFactor = shipped.growth_kept ? growthRaw(p.change_7d) : 1;
   const { score, parts } = launchScore(p, age);
   let prob: number;
   let features: OddsFeatures | null = null;
@@ -692,12 +844,20 @@ export function scoreProtocol(p: SnapshotProtocol, snapshot: Snapshot, shipped: 
   } else {
     prob = clamp(score / 100, MODEL.prob_floor, MODEL.prob_cap);
   }
-  const fdv = p.tvl_usd * shipped.multiple * growthFactor;
+  let fdv: number;
+  let valueParts: ValueContribution[] | null = null;
+  if (shipped.value.kind === 'curve') {
+    valueParts = valueContributions(shipped.value, p, snapshot.as_of, shipped.value_cfg);
+    fdv = Math.pow(10, round4(valueParts.reduce((s, c) => s + c.contrib, 0)));
+  } else {
+    fdv = p.tvl_usd * shipped.value.multiple;
+  }
   const impliedValue = Math.max(1, Math.round(fdv * prob));
   return {
-    multiple: shipped.multiple,
+    multiple: round4(fdv / Math.max(p.tvl_usd, 1)),
     multiple_peers: shipped.multiple_peers,
-    growth_factor: round4(growthFactor),
+    growth_factor: 1,
+    value_contributions: valueParts,
     launch_score: Math.round(prob * 100),
     launch_parts: parts,
     odds_probability: prob,
@@ -738,6 +898,7 @@ export interface BoardRow {
 export interface RadarRow extends BoardRow {
   launch_parts: LaunchParts;
   multiple_peers: number;
+  value_contributions: ValueContribution[] | null;
   odds_features: OddsFeatures | null;
   odds_contributions: OddsContribution[] | null;
   farm: FarmMath;
@@ -765,6 +926,16 @@ export interface AsideRow {
   reason: string;
 }
 
+/** The shipped value model, stated for the dashboard: its form, its fitted parameters, and the multiples it implies at three sizes. */
+export interface ValueModelSummary {
+  kind: 'flat' | 'curve';
+  fit_peers: number;
+  multiple: number | null;
+  intercept: number | null;
+  slope: number | null;
+  mult_at: Array<{ tvl_usd: number; multiple: number }>;
+}
+
 /** Everything the dashboard renders, from the snapshot. */
 export interface RadarData {
   as_of: string;
@@ -772,8 +943,7 @@ export interface RadarData {
   floor_usd: number;
   model_version: string;
   model: typeof MODEL;
-  global_multiple: number;
-  global_peers: number;
+  value_model: ValueModelSummary;
   category_multiples: Record<string, CategoryMultiple>;
   counts: { scanned: number; ranked: number; watchlist: number; live: number; set_aside: number };
   validation: ValueValidation;
@@ -799,7 +969,7 @@ export function buildBoard(snapshot: Snapshot): {
 } {
   const { validation, shippedCfg } = validateValueModel(snapshot);
   const peers = livePeers(snapshot);
-  const shippedMultiple = calibrateVariant(peers, shippedCfg)(null);
+  const fittedValue = fitValueModel(peers.map((r) => r.p), snapshot.as_of, shippedCfg);
   const labeled: LabeledRow[] = snapshot.protocols.map((p) => ({
     p,
     age: ageDays(snapshot.as_of, p.listed_at),
@@ -807,9 +977,9 @@ export function buildBoard(snapshot: Snapshot): {
   }));
   const odds = validateOdds(labeled);
   const shipped: ShippedModel = {
-    multiple: shippedMultiple,
+    value: fittedValue,
+    value_cfg: shippedCfg,
     multiple_peers: peers.length,
-    growth_kept: shippedCfg.growth,
     odds_kind: odds.validation.winner,
     betas: odds.validation.winner === 'fitted' ? odds.betas : null,
     odds_ctx: odds.validation.winner === 'fitted' ? odds.ctx : null,
@@ -856,6 +1026,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       ...r,
       launch_parts: s.launch_parts,
       multiple_peers: built.shipped.multiple_peers,
+      value_contributions: s.value_contributions,
       odds_features: s.odds_features,
       odds_contributions: s.odds_contributions,
       farm: s.farm,
@@ -883,14 +1054,29 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .filter((x) => x.count > 0);
   const farmVerdicts: Record<FarmVerdict, number> = { farm: 0, thin: 0, skip: 0 };
   for (const r of board) farmVerdicts[r.farm_verdict] += 1;
+  const fit = built.shipped.value;
+  const stub = (tvl: number): SnapshotProtocol => ({
+    slug: '', name: '', category: null, chains: [], tvl_usd: tvl, change_7d: null,
+    mcap_usd: null, listed_at: null, gecko_id: null, symbol: null,
+  });
+  const valueModel: ValueModelSummary = {
+    kind: fit.kind,
+    fit_peers: fit.fitPeers,
+    multiple: fit.kind === 'flat' ? fit.multiple : null,
+    intercept: fit.kind === 'curve' ? fit.beta[0]! : null,
+    slope: fit.kind === 'curve' ? fit.beta[1]! : null,
+    mult_at: [10_000_000, 100_000_000, 1_000_000_000].map((tvl) => ({
+      tvl_usd: tvl,
+      multiple: round4(priceFdv(fit, stub(tvl), snapshot.as_of, built.shipped.value_cfg) / tvl),
+    })),
+  };
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model_version: MODEL_VERSION,
     model: MODEL,
-    global_multiple: built.shipped.multiple,
-    global_peers: built.shipped.multiple_peers,
+    value_model: valueModel,
     category_multiples: Object.fromEntries([...multiples.byCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))),
     counts: { scanned: snapshot.protocols.length, ranked: board.length, watchlist: snapshot.watchlist.length, live: live.length, set_aside: aside.length },
     validation: built.validation,

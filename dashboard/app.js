@@ -31,15 +31,10 @@
   function round4(n) { return Math.round(n * 1e4) / 1e4; }
 
   // The shipped model, recomputed in the page from the row's own figures, exactly as
-  // lib/model.ts scores it: TVL x the flat global multiple x the fitted launch odds. The odds
-  // are re-summed from the row's printed contributions, so the page rebuilds the probability
-  // it displays rather than trusting it.
-  function growthKept() {
-    var t = DATA.validation.terms.filter(function (x) { return x.id === 'growth'; })[0];
-    return !!(t && t.kept);
-  }
+  // lib/model.ts scores it: the fitted size curve's priced parts are re-summed to log10 FDV,
+  // and the launch odds are re-summed from the row's printed contributions, so the page
+  // rebuilds the numbers it displays rather than trusting them.
   function impliedOf(r) {
-    var growth = growthKept() ? 1 + (clamp(r.change_7d === null ? 0 : r.change_7d, M.growth_floor, M.growth_cap) / 100) * M.growth_weight : 1;
     var prob;
     if (DATA.odds_model.kind === 'fitted' && r.odds_contributions) {
       var z = round4(r.odds_contributions.reduce(function (s, c) { return s + c.contrib; }, 0));
@@ -52,7 +47,13 @@
       var score = round4(clamp(M.score_base + round4(scale) + round4(age) + round4(momentum) + round4(spread), 0, 100));
       prob = clamp(score / 100, M.prob_floor, M.prob_cap);
     }
-    var fdvRaw = r.tvl_usd * r.multiple * growth;
+    var fdvRaw;
+    if (r.value_contributions) {
+      var z = round4(r.value_contributions.reduce(function (s, c) { return s + c.contrib; }, 0));
+      fdvRaw = Math.pow(10, z);
+    } else {
+      fdvRaw = r.tvl_usd * r.multiple;
+    }
     return { fdv: Math.max(1, Math.round(fdvRaw)), implied: Math.max(1, Math.round(fdvRaw * prob)), prob: prob };
   }
 
@@ -164,15 +165,21 @@
   }
 
   function modelPanel() {
-    var gm = DATA.global_multiple;
+    var vm = DATA.value_model;
     var b = DATA.odds_model.betas;
     var betaLine = b ? 'log-odds = ' + b.intercept.toFixed(2) + ' + ' + b.age_years.toFixed(2) + ' x age in years + ' + b.age_missing.toFixed(2) + ' x no listing date + ' + b.cat_logit.toFixed(2) + ' x category launch-rate logit + ' + b.log_tvl.toFixed(2) + ' x log10 TVL + ' + b.chains.toFixed(2) + ' x chains + (' + b.change_7d.toFixed(2) + ') x 7d change' : 'the v1 hand score ships, because it validated better';
+    var multLine = vm.mult_at.map(function (m) { return 'x' + m.multiple.toFixed(2) + ' at $' + (m.tvl_usd / 1000000) + 'M'; }).join(', ');
+    var valueHead = vm.kind === 'curve'
+      ? el('b', { text: 'Fitted size curve: log10 FDV = ' + vm.intercept.toFixed(2) + ' + ' + vm.slope.toFixed(2) + ' x log10 TVL' })
+      : el('b', { text: 'Global peer multiple x' + (vm.multiple || 0).toFixed(4) });
+    var valueText = vm.kind === 'curve'
+      ? 'Fitted on the snapshot\u2019s ' + vm.fit_peers + ' live-token peers by least absolute deviation: market cap grows slower than TVL, so the multiple the curve implies falls as TVL rises \u2014 ' + multLine + ' of TVL. It beat the flat global median multiple head-to-head on both held-out tests (evidence table below). Category offsets, comps cleaning, and age, 7-day change and chain-count terms were each tested on top of it and each failed at least one test, so the plain curve prices every row; each row\u2019s detail view sums its priced parts in the open.'
+      : 'The median market-cap / TVL of the snapshot\u2019s ' + vm.fit_peers + ' live-token peers with a positive market cap. The fitted size curve was tested against it head-to-head and failed, so the flat median prices every row. TVL x multiple is the implied FDV.';
     return el('section', { class: 'panel model' },
       el('h2', { text: 'The shipped model, stated in full' }),
-      el('div', { class: 'formula', text: 'implied value = TVL x global peer multiple x fitted launch odds' }),
+      el('div', { class: 'formula', text: 'implied value = size-curve FDV x fitted launch odds' }),
       el('div', { class: 'cols' },
-        el('div', null, el('b', { text: 'Global peer multiple x' + gm.toFixed(4) }),
-          el('span', { text: 'The median market-cap / TVL of the snapshot\u2019s ' + DATA.global_peers + ' live-token peers with a positive market cap. Category multiples, shrinkage, a growth factor and a clamp were all tested and all failed at least one held-out test (evidence table below), so one flat median prices every row. TVL x multiple is the implied FDV.' })),
+        el('div', null, valueHead, el('span', { text: valueText })),
         el('div', null, el('b', { text: 'Launch odds, fitted' }),
           el('span', { text: 'A logistic fit over all ' + DATA.odds_model.validation.labeled + ' labeled protocols in the snapshot: ' + betaLine + '. It beat the hand score out-of-sample (Brier ' + DATA.odds_model.validation.fitted_brier.toFixed(3) + ' vs ' + DATA.odds_model.validation.hand_brier.toFixed(3) + '), so the fit ships. Every row\u2019s detail view sums its parts in the open.' })),
         el('div', null, el('b', { text: 'Farm verdict' }),
@@ -202,7 +209,7 @@
       el('td', null, el('span', { class: 'verdict farm', text: 'FITTED SHIPS' }))));
     return el('section', { class: 'panel model evidence' },
       el('h2', { text: 'Out-of-sample evidence: every term had to pass twice' }),
-      el('p', { text: 'Backward elimination from the v1 model: each term was removed from the model as it then stood, and kept only if removing it made both held-out tests worse. Errors are geometric-mean fold errors against the peers\u2019 actual market caps. The shipped model\u2019s own held-out error is x' + v.shipped.loo.toFixed(2) + ' leave-one-out (median fold x' + v.shipped.median_fold_loo.toFixed(2) + ') and x' + v.shipped.wf.toFixed(2) + ' walk-forward. Peer tokens in this snapshot trade from x' + v.ratio_min + ' to x' + v.ratio_max.toFixed(1) + ' of TVL, which is why no TVL model pins them down; the claim made here is the ranking, and the tests are the price of making it.' }),
+      el('p', { text: 'How this table was made: every add-on the candidate model carried \u2014 chain count, 7-day change, age, category offsets, and three kinds of comps cleaning \u2014 was removed in turn from the full model, and kept only if removing it made both held-out tests worse; then the surviving curve had to beat the previous shipped model, the flat global median multiple, head-to-head on both tests (the first row: the curve\u2019s errors against the flat median\u2019s). Errors are geometric-mean fold errors against the peers\u2019 actual market caps. The shipped model\u2019s own held-out error is x' + v.shipped.loo.toFixed(2) + ' leave-one-out (median fold x' + v.shipped.median_fold_loo.toFixed(2) + ') and x' + v.shipped.wf.toFixed(2) + ' walk-forward. Peer tokens in this snapshot trade from x' + v.ratio_min + ' to x' + v.ratio_max.toFixed(1) + ' of TVL, which is why no TVL model pins them down; the claim made here is the ranking, and the tests are the price of making it.' }),
       el('div', { class: 'table-wrap' }, el('table', { class: 'evtable' },
         el('thead', null, el('tr', null,
           el('th', { scope: 'col', text: 'Term' }),
@@ -288,7 +295,7 @@
         tbody.appendChild(openOn(tr, 'board', r.slug));
       });
       panel.appendChild(el('div', { class: 'table-wrap' }, el('table', null,
-        el('caption', { text: 'Pre-token protocols ranked by implied value: TVL x the global live-peer multiple x fitted launch odds. The verdict costs each row\u2019s farm plan against its implied value (be = breakeven capture). Select any row for its full model, odds and farm plan.' }),
+        el('caption', { text: 'Pre-token protocols ranked by implied value: the fitted size curve on TVL, times fitted launch odds. The verdict costs each row\u2019s farm plan against its implied value (be = breakeven capture). Select any row for its full model, odds and farm plan.' }),
         el('thead', null, el('tr', null, sortHeader('implied', 'Rank'), sortHeader('name', 'Protocol'), sortHeader('tvl', 'TVL'), sortHeader('growth', '7d'), sortHeader('age', 'Age'), el('th', { scope: 'col', text: 'Mult' }), sortHeader('launch', 'Odds'), el('th', { scope: 'col', text: 'Implied FDV' }), sortHeader('implied', 'Implied value'), el('th', { scope: 'col', text: 'Verdict' }))),
         tbody)));
       if (!state.all && total > shown.length) panel.appendChild(el('button', { class: 'button more', type: 'button', text: 'Show all ' + total + ' rows', onclick: function () { state.all = true; renderTable(); } }));
@@ -307,7 +314,7 @@
         lbody.appendChild(openOn(tr, 'live', r.slug));
       });
       panel.appendChild(el('div', { class: 'table-wrap' }, el('table', null,
-        el('caption', { text: 'Live tokens: these protocols already trade, so their market cap is a fact, not a model. They calibrate the board\u2019s multiples and are never ranked as launches.' }),
+        el('caption', { text: 'Live tokens: these protocols already trade, so their market cap is a fact, not a model. They are the peers the board\u2019s size curve is fitted on, and are never ranked as launches.' }),
         el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Token' }), el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: '7d' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Mcap / TVL' }))),
         lbody)));
       if (!state.all && total > lshown.length) panel.appendChild(el('button', { class: 'button more', type: 'button', text: 'Show all ' + total + ' rows', onclick: function () { state.all = true; renderTable(); } }));
@@ -362,9 +369,25 @@
     if (kind === 'board') {
       var chk = impliedOf(r);
       var f = r.farm;
-      var eq = [eqRow('TVL', fmtUsd(r.tvl_usd)),
-        eqRow('Global peer multiple (' + r.multiple_peers + ' live peers)', r.multiple.toFixed(4) + 'x'),
-        eqRow('Implied FDV', fmtUsd(r.implied_fdv_usd))];
+      var eq = [eqRow('TVL', fmtUsd(r.tvl_usd))];
+      if (r.value_contributions) {
+        var vlabels = { intercept: 'Intercept', size: 'Size: log10 of TVL', age: 'Age, years', change: '7-day change', chains: 'Chains, log', category: 'Category offset' };
+        var vfmt = function (key, v) {
+          if (key === 'intercept') return '\u2014';
+          if (key === 'category') return v.toFixed(4);
+          return v.toFixed(2);
+        };
+        r.value_contributions.forEach(function (c) {
+          eq.push(eqRow((vlabels[c.key] || c.key) + '  ' + vfmt(c.key, c.value) + ' x ' + c.beta.toFixed(2), c.contrib.toFixed(4)));
+        });
+        var vz = round4(r.value_contributions.reduce(function (s, c) { return s + c.contrib; }, 0));
+        eq.push(eqRow('log10 of implied FDV (the parts above, summed)', vz.toFixed(4)));
+        eq.push(eqRow('Implied multiple at this TVL', r.multiple.toFixed(4) + 'x'));
+        eq.push(eqRow('Implied FDV', fmtUsd(r.implied_fdv_usd)));
+      } else {
+        eq.push(eqRow('Global peer multiple (' + r.multiple_peers + ' live peers)', r.multiple.toFixed(4) + 'x'));
+        eq.push(eqRow('Implied FDV', fmtUsd(r.implied_fdv_usd)));
+      }
       if (r.growth_factor !== 1) eq.push(eqRow('Growth factor (7d ' + fmtPct(r.change_7d) + ')', r.growth_factor.toFixed(4) + 'x'));
       eq.push(eqRow('Launch odds (fitted)', r.odds_probability.toFixed(2)));
       eq.push(eqRow('Implied value', fmtUsd(r.implied_value_usd), true));
@@ -434,7 +457,7 @@
           eqRow('TVL', fmtUsd(r.tvl_usd)), eqRow('Market cap', fmtUsd(r.mcap_usd)),
           eqRow('Mcap / TVL', r.mcap_usd && r.tvl_usd ? (r.mcap_usd / r.tvl_usd).toFixed(3) + 'x' : 'n/a'),
           eqRow('7-day TVL change', fmtPct(r.change_7d))),
-        el('p', { class: 'sub', text: (r.symbol ? 'Its token trades as ' + r.symbol + '. ' : '') + 'The radar does not rank it: a launch already happened here. Its market-cap / TVL is one of the readings the board\u2019s global multiple is calibrated from, and one of the held-out tests\u2019 ground truths.' })));
+        el('p', { class: 'sub', text: (r.symbol ? 'Its token trades as ' + r.symbol + '. ' : '') + 'The radar does not rank it: a launch already happened here. Its market-cap / TVL is one of the readings the board\u2019s size curve is fitted on, and one of the held-out tests\u2019 ground truths.' })));
     } else {
       dialog.appendChild(el('section', { class: 'detail-section' },
         el('h3', { text: 'Why it is not ranked' }),
