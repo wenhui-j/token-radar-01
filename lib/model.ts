@@ -26,17 +26,29 @@
 //             curve ships, with a held-out error of x4.89 leave-one-out and x5.20 walk-forward,
 //             geometric-mean fold error, against the flat median's x6.09 and x6.36. The
 //             dashboard's evidence table prints both tests' errors with and without each term.
+//             This version adds two robustness reads of the shipped curve: prediction
+//             intervals built from its own leave-one-out residuals (their measured coverage
+//             on both held-out tests is printed, and every board row carries the 50% and 80%
+//             ranges), and a peer-set sensitivity — the two tests rerun on 37 rebuilt peer
+//             sets (three higher TVL floors, and each peer category left out in turn), whose
+//             error range is printed beside the headline errors.
 //   odds      the launch probability is a logistic fit over all 758 labeled protocols (token
 //             recorded or not), on log TVL, tokenless age, chain count, 7-day change, a
 //             missing-date flag, the category's own smoothed launch rate, and a scale-by-age
 //             interaction. It was validated against the v1 hand score with a split-half Brier
 //             score — fitted 0.198, hand 0.246, base rate 0.248 — so the fit ships, and every
-//             row prints the parts its probability is summed from. This version also read the
-//             record as launch times and fitted a survival family against it — proportional
+//             row prints the parts its probability is summed from. The radar-6 round also read
+//             the record as launch times and fitted a survival family against it — proportional
 //             hazards, hazards with a baseline per category, and the categories' own survival
 //             curves — on the same split halves; none beat the logistic on both halves (the
 //             category-baseline hazards came closest, a split decision), so the logistic
-//             still ships and the challengers are printed in the evidence table.
+//             still ships and the challengers are printed in the evidence table. This version
+//             adds a calibration read of the shipped odds — every protocol's out-of-sample
+//             probability against its outcome, by decile — and two recalibration challengers
+//             (a Platt rescaling and an isotonic rescaling, each fitted by cross-fitting
+//             inside the training half): neither improved both split halves on both Brier
+//             score and calibration error, so the logistic's own probabilities ship and the
+//             calibration table is printed as evidence.
 //   controls  both models also face a permutation control inside every run: twenty
 //             deterministic shuffles of the record (market caps shuffled among the peers,
 //             labels shuffled among the protocols), each refitted and rescored by the full
@@ -78,7 +90,7 @@ export interface Snapshot {
 }
 
 /** The model's version label: the dashboard names it and the board carries it. */
-export const MODEL_VERSION = 'radar-6';
+export const MODEL_VERSION = 'radar-7';
 
 /** The model's constants, carried into data.js so the page states the same numbers it runs. */
 export const MODEL = {
@@ -162,6 +174,16 @@ function median(values: number[]): number {
   const s = [...values].sort((a, b) => a - b);
   const mid = Math.floor(s.length / 2);
   return s.length % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
+}
+
+/** A quantile of a non-empty list by linear interpolation between the bracketing order statistics. */
+function quantileInterp(values: number[], f: number): number {
+  const s = [...values].sort((a, b) => a - b);
+  if (s.length === 1) return s[0]!;
+  const pos = f * (s.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return s[lo]! + (s[hi]! - s[lo]!) * (pos - lo);
 }
 
 /**
@@ -461,6 +483,15 @@ export interface ValueTermResult {
   note: string;
 }
 
+/** One prediction-interval level: the residual quantiles that set it, and its measured coverage on both held-out tests. */
+export interface ValueIntervalLevel {
+  nominal: number;
+  q_lo: number;
+  q_hi: number;
+  cov_loo: number;
+  cov_wf: number;
+}
+
 export interface ValueValidation {
   peers: number;
   loo_predictions: number;
@@ -472,6 +503,8 @@ export interface ValueValidation {
   terms_tested: number;
   shipped: { loo: number; wf: number; median_fold_loo: number };
   permutation: { reps: number; loo_median: number; loo_best: number; loo_beaten: number; wf_median: number; wf_best: number; wf_beaten: number };
+  intervals: { scale: number; levels: ValueIntervalLevel[] };
+  sensitivity: { variants: number; loo_min: number; loo_max: number; wf_min: number; wf_max: number; loo_worst: string; wf_worst: string };
 }
 
 /**
@@ -487,7 +520,11 @@ export interface ValueValidation {
  * size term (the radar-5 round), and an ordinary-least-squares refit, a hinge at $50M, a
  * local-median multiple and a TVL-quintile step curve (the radar-6 round). None did. Last, a
  * permutation control refits the shipped curve on twenty deterministic shuffles of the
- * peers' market caps; the shuffled errors are reported beside the real ones.
+ * peers' market caps; the shuffled errors are reported beside the real ones. The radar-7
+ * round adds two reads of the shipped curve rather than two more challengers: prediction
+ * intervals from its leave-one-out residuals, with coverage measured on both tests (one
+ * residual-scale calibration if a level misses its nominal coverage by more than ten
+ * points on either test), and a peer-set sensitivity over rebuilt peer sets.
  */
 export function validateValueModel(snapshot: Snapshot): { validation: ValueValidation; shippedCfg: ValueCfg } {
   const asOf = snapshot.as_of;
@@ -718,11 +755,112 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
     wf_beaten: permWfs.filter((e) => e <= finalE.wf).length,
   };
 
-  const folds: number[] = [];
+  const looPairs: Array<[number, number]> = [];
   for (let i = 0; i < peers.length; i++) {
     const fit = fitValueModel(peerProtocols.filter((_, j) => j !== i), asOf, shippedCfg);
-    folds.push(Math.exp(Math.abs(Math.log(predict(fit, peerProtocols[i]!, shippedCfg) / (peerProtocols[i]!.mcap_usd ?? 0)))));
+    looPairs.push([predict(fit, peerProtocols[i]!, shippedCfg), peerProtocols[i]!.mcap_usd ?? 0]);
   }
+  const folds = looPairs.map(([pred, actual]) => Math.exp(Math.abs(Math.log(pred / actual))));
+  const wfPairs: Array<[number, number]> = [];
+  {
+    const sorted = wfSortedOf(peers);
+    let start = Math.floor(sorted.length * 0.25);
+    let train = sorted.slice(0, start);
+    for (const frac of [0.5, 0.75, 1]) {
+      const end = Math.floor(sorted.length * frac);
+      const test = sorted.slice(start, end);
+      const fit = fitValueModel(train.map((r) => r.p), asOf, shippedCfg);
+      for (const r of test) wfPairs.push([predict(fit, r.p, shippedCfg), r.p.mcap_usd ?? 0]);
+      train = train.concat(test);
+      start = end;
+    }
+  }
+
+  // Prediction intervals from the shipped model's own held-out residuals (log10 of actual
+  // over predicted). A level's interval is the point estimate times ten to the residual
+  // quantiles; its coverage is measured, not assumed — leave-one-out with each peer's
+  // interval built from the other peers' residuals, and walk-forward with intervals built
+  // from all the leave-one-out residuals. If either test's coverage at either level lands
+  // more than ten points from nominal, the quantiles are widened or narrowed by one scale
+  // factor, chosen on the leave-one-out coverage alone, and both tests are re-measured.
+  const looResid = looPairs.map(([pred, actual]) => Math.log10(actual / pred));
+  const coverageAt = (scale: number): Array<{ nominal: number; cov_loo: number; cov_wf: number }> =>
+    [0.5, 0.8].map((nominal) => {
+      const tail = (1 - nominal) / 2;
+      let hitLoo = 0;
+      for (let i = 0; i < looResid.length; i++) {
+        const others = looResid.filter((_, j) => j !== i);
+        if (looResid[i]! >= scale * quantileInterp(others, tail) && looResid[i]! <= scale * quantileInterp(others, 1 - tail)) hitLoo++;
+      }
+      const lo = scale * quantileInterp(looResid, tail);
+      const hi = scale * quantileInterp(looResid, 1 - tail);
+      let hitWf = 0;
+      for (const [pred, actual] of wfPairs) {
+        const r = Math.log10(actual / pred);
+        if (r >= lo && r <= hi) hitWf++;
+      }
+      return { nominal, cov_loo: hitLoo / looResid.length, cov_wf: hitWf / wfPairs.length };
+    });
+  let intervalScale = 1;
+  let coverage = coverageAt(1);
+  const offTarget = (rows: Array<{ nominal: number; cov_loo: number; cov_wf: number }>): boolean =>
+    rows.some((r) => Math.abs(r.cov_loo - r.nominal) > 0.1 || Math.abs(r.cov_wf - r.nominal) > 0.1);
+  if (offTarget(coverage)) {
+    let bestScore = Infinity;
+    for (let s = 0.6; s <= 1.8001; s += 0.02) {
+      const c = coverageAt(s);
+      const score = c.reduce((acc, r) => acc + Math.abs(r.cov_loo - r.nominal), 0);
+      if (score < bestScore) { bestScore = score; intervalScale = s; coverage = c; }
+    }
+  }
+  const intervals = {
+    scale: round4(intervalScale),
+    levels: coverage.map((r) => {
+      const tail = (1 - r.nominal) / 2;
+      return {
+        nominal: r.nominal,
+        q_lo: round4(intervalScale * quantileInterp(looResid, tail)),
+        q_hi: round4(intervalScale * quantileInterp(looResid, 1 - tail)),
+        cov_loo: round4(r.cov_loo),
+        cov_wf: round4(r.cov_wf),
+      };
+    }),
+  };
+
+  // Peer-set sensitivity: the shipped curve refitted under rebuilt peer sets — three
+  // higher TVL floors, and each peer category left out in turn — and rescored by both
+  // tests. The shipped set is already the loosest the sealed snapshot allows, so the
+  // floors only rise; what is reported is the range the headline errors move over.
+  const sensVariants: Array<{ name: string; rows: PeerRow[] }> = [];
+  for (const floor of [10_000_000, 25_000_000, 50_000_000]) {
+    sensVariants.push({ name: `peers under $${floor / 1_000_000}M of TVL left out`, rows: peers.filter((r) => r.p.tvl_usd >= floor) });
+  }
+  for (const cat of [...new Set(peers.map((r) => r.p.category ?? 'Uncategorized'))].sort()) {
+    sensVariants.push({ name: `${cat} peers left out`, rows: peers.filter((r) => (r.p.category ?? 'Uncategorized') !== cat) });
+  }
+  let sensLooMin = Infinity;
+  let sensLooMax = -Infinity;
+  let sensWfMin = Infinity;
+  let sensWfMax = -Infinity;
+  let sensLooWorst = '';
+  let sensWfWorst = '';
+  for (const v of sensVariants) {
+    const e = { loo: looErrorOn(v.rows, shippedCfg), wf: wfErrorOn(v.rows, shippedCfg) };
+    if (e.loo < sensLooMin) sensLooMin = e.loo;
+    if (e.loo > sensLooMax) { sensLooMax = e.loo; sensLooWorst = v.name; }
+    if (e.wf < sensWfMin) sensWfMin = e.wf;
+    if (e.wf > sensWfMax) { sensWfMax = e.wf; sensWfWorst = v.name; }
+  }
+  const sensitivity = {
+    variants: sensVariants.length,
+    loo_min: round4(sensLooMin),
+    loo_max: round4(sensLooMax),
+    wf_min: round4(sensWfMin),
+    wf_max: round4(sensWfMax),
+    loo_worst: sensLooWorst,
+    wf_worst: sensWfWorst,
+  };
+
   const ratios = peers.map((r) => r.ratio);
   const validation: ValueValidation = {
     peers: peers.length,
@@ -735,6 +873,8 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
     terms_tested: terms.filter((t) => t.id !== 'placebo').length,
     shipped: { loo: round4(finalE.loo), wf: round4(finalE.wf), median_fold_loo: round4(median(folds)) },
     permutation,
+    intervals,
+    sensitivity,
   };
   return { validation, shippedCfg };
 }
@@ -922,6 +1062,7 @@ export interface OddsValidation {
   winner: 'fitted' | 'hand';
   candidates: OddsCandidateResult[];
   permutation: { reps: number; brier_median: number; brier_best: number; beaten: number };
+  calibration: { bins: CalibrationBin[]; ece: number };
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,6 +1174,106 @@ function isotonicAt(curve: Array<{ age: number; value: number }>, age: number): 
   return v;
 }
 
+// ---------------------------------------------------------------------------
+// The radar-7 recalibration challengers for the odds. Each is fitted by
+// cross-fitting inside the training half — the half is split in two, the
+// logistic is fitted on each part and read on the other, and the rescaling
+// is fitted on those out-of-fold probabilities — so a rescaling never sees
+// the half it is then applied to. A challenger ships only if it is no worse
+// than the shipped logistic's Brier on BOTH split halves and improves the
+// calibration error on both.
+// ---------------------------------------------------------------------------
+
+/** The logit of a probability, clamped off the rails. */
+function logitOf(p: number): number {
+  const c = clamp(p, 1e-6, 1 - 1e-6);
+  return Math.log(c / (1 - c));
+}
+
+/** A two-parameter Platt rescaling — a logistic on the logit's own value — fitted by IRLS. Deterministic: fixed iterations. */
+function fitPlatt(points: Array<{ z: number; label: number }>): { a: number; b: number } {
+  let a = 0;
+  let b = 1;
+  for (let iter = 0; iter < 50; iter++) {
+    let g0 = 0;
+    let g1 = 0;
+    let h00 = 0;
+    let h01 = 0;
+    let h11 = 0;
+    for (const { z, label } of points) {
+      const p = 1 / (1 + Math.exp(-clamp(a + b * z, -30, 30)));
+      const w = Math.max(p * (1 - p), 1e-9);
+      g0 += label - p;
+      g1 += z * (label - p);
+      h00 += w;
+      h01 += w * z;
+      h11 += w * z * z;
+    }
+    h00 += 1e-6;
+    h11 += 1e-6;
+    const det = h00 * h11 - h01 * h01;
+    const da = (h11 * g0 - h01 * g1) / det;
+    const db = (h00 * g1 - h01 * g0) / det;
+    a += da;
+    b += db;
+    if (Math.max(Math.abs(da), Math.abs(db)) < 1e-10) break;
+  }
+  return { a, b };
+}
+
+/** An isotonic (pool-adjacent-violators) rescaling of probability against outcome, as breakpoints. */
+function fitProbIso(points: Array<{ prob: number; label: number }>): Array<{ prob: number; value: number }> {
+  const pts = [...points].sort((x, y) => x.prob - y.prob);
+  const blocks: Array<{ prob: number; sum: number; n: number }> = [];
+  for (const pt of pts) {
+    let block = { prob: pt.prob, sum: pt.label, n: 1 };
+    while (blocks.length > 0 && blocks[blocks.length - 1]!.sum / blocks[blocks.length - 1]!.n > block.sum / block.n) {
+      const prev = blocks.pop()!;
+      block = { prob: prev.prob, sum: prev.sum + block.sum, n: prev.n + block.n };
+    }
+    blocks.push(block);
+  }
+  return blocks.map((b) => ({ prob: b.prob, value: b.sum / b.n }));
+}
+
+function probIsoAt(curve: Array<{ prob: number; value: number }>, prob: number): number {
+  let v = curve.length > 0 ? curve[0]!.value : 0;
+  for (const b of curve) {
+    if (b.prob <= prob) v = b.value;
+    else break;
+  }
+  return v;
+}
+
+/** One decile bin of the calibration read: how many out-of-sample probabilities fell in it, their mean, and the share that launched. */
+export interface CalibrationBin {
+  lo: number;
+  hi: number;
+  n: number;
+  pred: number | null;
+  actual: number | null;
+}
+
+function calibrationBinsOf(pairs: Array<{ prob: number; label: number }>): CalibrationBin[] {
+  const raw = Array.from({ length: 10 }, (_, i) => ({ lo: i / 10, hi: (i + 1) / 10, n: 0, predSum: 0, actSum: 0 }));
+  for (const { prob, label } of pairs) {
+    const b = raw[Math.min(9, Math.floor(prob * 10))]!;
+    b.n += 1;
+    b.predSum += prob;
+    b.actSum += label;
+  }
+  return raw.map((b) => ({ lo: b.lo, hi: b.hi, n: b.n, pred: b.n > 0 ? round4(b.predSum / b.n) : null, actual: b.n > 0 ? round4(b.actSum / b.n) : null }));
+}
+
+/** The calibration error of a set of predictions: the count-weighted mean gap between predicted and actual across the decile bins. */
+function eceOfPairs(pairs: Array<{ prob: number; label: number }>): number {
+  let e = 0;
+  for (const b of calibrationBinsOf(pairs)) {
+    if (b.n > 0 && b.pred !== null && b.actual !== null) e += (b.n / pairs.length) * Math.abs(b.pred - b.actual);
+  }
+  return e;
+}
+
 /** Split-half Brier validation of the fitted odds against the v1 hand score and the base rate. */
 export function validateOdds(labeled: LabeledRow[]): { validation: OddsValidation; betas: OddsBetas; ctx: OddsContext } {
   const bySlug = [...labeled].sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
@@ -1043,13 +1284,17 @@ export function validateOdds(labeled: LabeledRow[]): { validation: OddsValidatio
   let baseSq = 0;
   let fittedSqAB = 0;
   let fittedSqBA = 0;
-  const runHalf = (train: LabeledRow[], test: LabeledRow[]): number => {
+  const oosAB: Array<{ prob: number; label: number }> = [];
+  const oosBA: Array<{ prob: number; label: number }> = [];
+  const runHalf = (train: LabeledRow[], test: LabeledRow[], sink: Array<{ prob: number; label: number }>): number => {
     const ctx = oddsContext(train);
     const betas = fitOdds(train, ctx);
     const baseRate = train.reduce((s, r) => s + r.label, 0) / train.length;
     let halfSq = 0;
     for (const r of test) {
-      const sq = (predictOdds(r.p, r.age, betas, ctx).prob - r.label) ** 2;
+      const prob = predictOdds(r.p, r.age, betas, ctx).prob;
+      sink.push({ prob, label: r.label });
+      const sq = (prob - r.label) ** 2;
       fittedSq += sq;
       halfSq += sq;
       handSq += (clamp(launchScore(r.p, r.age).score / 100, MODEL.prob_floor, MODEL.prob_cap) - r.label) ** 2;
@@ -1057,8 +1302,8 @@ export function validateOdds(labeled: LabeledRow[]): { validation: OddsValidatio
     }
     return halfSq;
   };
-  fittedSqAB = runHalf(halfA, halfB);
-  fittedSqBA = runHalf(halfB, halfA);
+  fittedSqAB = runHalf(halfA, halfB, oosAB);
+  fittedSqBA = runHalf(halfB, halfA, oosBA);
   const n = labeled.length;
   const fittedBrier = round4(fittedSq / n);
   const handBrier = round4(handSq / n);
@@ -1125,6 +1370,66 @@ export function validateOdds(labeled: LabeledRow[]): { validation: OddsValidatio
     },
   ];
 
+  // The radar-7 recalibration challengers, scored on the same two halves. A rescaling is
+  // adopted only if its Brier is no worse than the logistic's on both halves AND its
+  // calibration error improves on both; the calibration table itself is computed from the
+  // same out-of-sample probabilities (each protocol read by the half that did not fit it)
+  // and ships as evidence whichever way the challengers land.
+  const crossfitProbs = (train: LabeledRow[]): Map<string, number> => {
+    const t1 = train.filter((_, i) => i % 2 === 0);
+    const t2 = train.filter((_, i) => i % 2 === 1);
+    const out = new Map<string, number>();
+    for (const [fitSet, predSet] of [[t1, t2], [t2, t1]] as const) {
+      const c = oddsContext(fitSet);
+      const b = fitOdds(fitSet, c);
+      for (const r of predSet) out.set(r.p.slug, predictOdds(r.p, r.age, b, c).prob);
+    }
+    return out;
+  };
+  const recalHalves = (mode: 'platt' | 'iso'): { ab: number; ba: number; ece_ab: number; ece_ba: number } => {
+    const score = (train: LabeledRow[], test: LabeledRow[]): { brier: number; ece: number } => {
+      const c = oddsContext(train);
+      const b = fitOdds(train, c);
+      const cf = crossfitProbs(train);
+      const pts = train.map((r) => ({ prob: cf.get(r.p.slug)!, label: r.label }));
+      const platt = mode === 'platt' ? fitPlatt(pts.map((x) => ({ z: logitOf(x.prob), label: x.label }))) : null;
+      const iso = mode === 'iso' ? fitProbIso(pts) : null;
+      const pairs = test.map((r) => {
+        const raw = predictOdds(r.p, r.age, b, c).prob;
+        const p = platt !== null
+          ? clamp(1 / (1 + Math.exp(-(platt.a + platt.b * logitOf(raw)))), MODEL.prob_floor, MODEL.prob_cap)
+          : clamp(probIsoAt(iso!, raw), MODEL.prob_floor, MODEL.prob_cap);
+        return { prob: p, label: r.label };
+      });
+      return { brier: pairs.reduce((s, x) => s + (x.prob - x.label) ** 2, 0) / pairs.length, ece: eceOfPairs(pairs) };
+    };
+    const ab = score(halfA, halfB);
+    const ba = score(halfB, halfA);
+    return { ab: ab.brier, ba: ba.brier, ece_ab: ab.ece, ece_ba: ba.ece };
+  };
+  const fittedRawAB = fittedSqAB / halfB.length;
+  const fittedRawBA = fittedSqBA / halfA.length;
+  const rawEceAB = eceOfPairs(oosAB);
+  const rawEceBA = eceOfPairs(oosBA);
+  const plattR = recalHalves('platt');
+  const isoR = recalHalves('iso');
+  candidates.push(
+    {
+      id: 'platt', label: 'Recalibration challenger: a Platt rescaling of the shipped probabilities',
+      brier_ab: round4(plattR.ab), brier_ba: round4(plattR.ba), brier: round4((plattR.ab * halfB.length + plattR.ba * halfA.length) / n),
+      adopted: plattR.ab <= fittedRawAB && plattR.ba <= fittedRawBA && plattR.ece_ab < rawEceAB && plattR.ece_ba < rawEceBA,
+      note: `A two-parameter rescaling of the logit's own value, fitted by cross-fitting inside each training half so it never sees the half it rescales. It improved the first half-pair on both measures (calibration error ${plattR.ece_ab.toFixed(3)} against the logistic's ${rawEceAB.toFixed(3)}) and worsened the second on both (calibration error ${plattR.ece_ba.toFixed(3)} against ${rawEceBA.toFixed(3)}) — a split decision, and adoption needs both halves on both measures, so the logistic's own probabilities ship.`,
+    },
+    {
+      id: 'iso', label: 'Recalibration challenger: an isotonic rescaling of the shipped probabilities',
+      brier_ab: round4(isoR.ab), brier_ba: round4(isoR.ba), brier: round4((isoR.ab * halfB.length + isoR.ba * halfA.length) / n),
+      adopted: isoR.ab <= fittedRawAB && isoR.ba <= fittedRawBA && isoR.ece_ab < rawEceAB && isoR.ece_ba < rawEceBA,
+      note: `A free-form monotone rescaling, fitted the same cross-fitted way. It lost on both halves on both measures (calibration error ${isoR.ece_ab.toFixed(3)} and ${isoR.ece_ba.toFixed(3)} against the logistic's ${rawEceAB.toFixed(3)} and ${rawEceBA.toFixed(3)}): the step function spends the training half's noise, and the halves disagree about where the steps belong.`,
+    },
+  );
+  const oosAll = [...oosAB, ...oosBA];
+  const calibration = { bins: calibrationBinsOf(oosAll), ece: round4(eceOfPairs(oosAll)) };
+
   // Permutation control for the odds: the shipped logistic refitted on the same rows with
   // their labels shuffled, so no feature carries any signal. Twenty deterministic shuffles,
   // the full split-half protocol each time; the real Brier must sit far below every shuffled
@@ -1162,6 +1467,7 @@ export function validateOdds(labeled: LabeledRow[]): { validation: OddsValidatio
     winner: fittedBrier <= handBrier ? 'fitted' : 'hand',
     candidates,
     permutation: oddsPermutation,
+    calibration,
   };
   const ctx = oddsContext(labeled);
   return { validation, betas: fitOdds(labeled, ctx), ctx };
@@ -1318,6 +1624,16 @@ export interface RadarRow extends BoardRow {
   odds_features: OddsFeatures | null;
   odds_contributions: OddsContribution[] | null;
   farm: FarmMath;
+  fdv_i50: [number, number];
+  fdv_i80: [number, number];
+  value_i50: [number, number];
+  value_i80: [number, number];
+}
+
+/** One age bucket of the descriptive record: how many labeled protocols sit in it, and the share that already record a token. */
+export interface SurvivalCell {
+  n: number;
+  share: number | null;
 }
 
 /** A live-token protocol: it already trades, so the dashboard shows the market's own value. */
@@ -1371,6 +1687,8 @@ export interface RadarData {
   };
   accounting: { aside_by_reason: Array<{ key: string; label: string; count: number }> };
   farm_verdicts: Record<FarmVerdict, number>;
+  universe: { implied_total: number; implied_median: number; fdv_total: number };
+  survival: { edges: number[]; excluded_no_date: number; global: SurvivalCell[]; by_category: Record<string, SurvivalCell[]> };
   rows: RadarRow[];
   live: LiveRow[];
   aside: AsideRow[];
@@ -1435,9 +1753,21 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const built = buildBoard(snapshot);
   const board = built.board;
   const multiples = categoryMultiples(snapshot);
+  const iv50 = built.validation.intervals.levels.find((l) => l.nominal === 0.5)!;
+  const iv80 = built.validation.intervals.levels.find((l) => l.nominal === 0.8)!;
+  const rangeOf = (fdv: number, prob: number, level: ValueIntervalLevel): { fdv: [number, number]; value: [number, number] } => {
+    const lo = Math.pow(10, level.q_lo);
+    const hi = Math.pow(10, level.q_hi);
+    return {
+      fdv: [Math.max(1, Math.round(fdv * lo)), Math.round(fdv * hi)],
+      value: [Math.max(1, Math.round(fdv * lo * prob)), Math.round(fdv * hi * prob)],
+    };
+  };
   const rows: RadarRow[] = board.map((r) => {
     const p = snapshot.protocols.find((x) => x.slug === r.slug)!;
     const s = scoreProtocol(p, snapshot, built.shipped);
+    const r50 = rangeOf(s.implied_fdv_usd, s.odds_probability, iv50);
+    const r80 = rangeOf(s.implied_fdv_usd, s.odds_probability, iv80);
     return {
       ...r,
       launch_parts: s.launch_parts,
@@ -1446,6 +1776,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       odds_features: s.odds_features,
       odds_contributions: s.odds_contributions,
       farm: s.farm,
+      fdv_i50: r50.fdv,
+      fdv_i80: r80.fdv,
+      value_i50: r50.value,
+      value_i80: r80.value,
     };
   });
   const live: LiveRow[] = snapshot.protocols
@@ -1470,6 +1804,44 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .filter((x) => x.count > 0);
   const farmVerdicts: Record<FarmVerdict, number> = { farm: 0, thin: 0, skip: 0 };
   for (const r of board) farmVerdicts[r.farm_verdict] += 1;
+  const universe = {
+    implied_total: board.reduce((s, r) => s + r.implied_value_usd, 0),
+    implied_median: Math.round(median(board.map((r) => r.implied_value_usd))),
+    fdv_total: board.reduce((s, r) => s + r.implied_fdv_usd, 0),
+  };
+  // The record read plainly, for the descriptive chart: by tokenless-age bucket, the
+  // share of labeled protocols that already record a token, globally and per category.
+  // A cross-section of the snapshot, not a model: nothing here feeds any row's odds.
+  const SURV_EDGES = [0, 0.5, 1, 2, 3, 6];
+  const survBucket = (ageYears: number): number => {
+    for (let i = 0; i < SURV_EDGES.length - 1; i++) if (ageYears < SURV_EDGES[i + 1]!) return i;
+    return SURV_EDGES.length - 2;
+  };
+  const survCells = (): Array<{ n: number; k: number }> => SURV_EDGES.slice(0, -1).map(() => ({ n: 0, k: 0 }));
+  const globalCells = survCells();
+  const catCells = new Map<string, Array<{ n: number; k: number }>>();
+  let survExcluded = 0;
+  for (const p of snapshot.protocols) {
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    if (age === null) { survExcluded += 1; continue; }
+    const b = survBucket(age / 365);
+    const label = isPreToken(p) ? 0 : 1;
+    globalCells[b]!.n += 1;
+    globalCells[b]!.k += label;
+    const cat = p.category ?? 'Uncategorized';
+    let cells = catCells.get(cat);
+    if (cells === undefined) { cells = survCells(); catCells.set(cat, cells); }
+    cells[b]!.n += 1;
+    cells[b]!.k += label;
+  }
+  const toCells = (cells: Array<{ n: number; k: number }>): SurvivalCell[] =>
+    cells.map((c) => ({ n: c.n, share: c.n > 0 ? round4(c.k / c.n) : null }));
+  const survival = {
+    edges: SURV_EDGES,
+    excluded_no_date: survExcluded,
+    global: toCells(globalCells),
+    by_category: Object.fromEntries([...catCells.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([k, v]) => [k, toCells(v)])),
+  };
   const fit = built.shipped.value;
   const stub = (tvl: number): SnapshotProtocol => ({
     slug: '', name: '', category: null, chains: [], tvl_usd: tvl, change_7d: null,
@@ -1504,6 +1876,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     },
     accounting: { aside_by_reason: asideByReason },
     farm_verdicts: farmVerdicts,
+    universe,
+    survival,
     rows,
     live,
     aside,
