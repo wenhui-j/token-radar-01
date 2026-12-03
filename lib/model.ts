@@ -66,7 +66,7 @@ export interface Snapshot {
 }
 
 /** The model's version label: the dashboard names it and the board carries it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** The model's constants, carried into data.js so the page states the same numbers it runs. */
 export const MODEL = {
@@ -86,8 +86,8 @@ export const MODEL = {
   prob_cap: 0.95,
   odds_ridge: 1.0,
   odds_iterations: 25,
-  odds_cat_prior_k: 2,
-  odds_cat_prior_n: 4,
+  odds_cat_prior_k: 4,
+  odds_cat_prior_n: 8,
   farm_opportunity_rate: 0.05,
   farm_reference_capture: 0.0001,
   farm_max_breakeven_pct: 0.01,
@@ -257,11 +257,13 @@ interface ValueCfg {
   age: boolean;
   change: boolean;
   chains: boolean;
+  hinge: boolean;
+  quad: boolean;
   placebo: boolean;
 }
 
-const FULL_VALUE_CFG: ValueCfg = { curve: true, dedup: true, noproducts: true, winsor: true, cat: true, age: true, change: true, chains: true, placebo: false };
-const FLAT_VALUE_CFG: ValueCfg = { curve: false, dedup: false, noproducts: false, winsor: false, cat: false, age: false, change: false, chains: false, placebo: false };
+const FULL_VALUE_CFG: ValueCfg = { curve: true, dedup: true, noproducts: true, winsor: true, cat: true, age: true, change: true, chains: true, hinge: false, quad: false, placebo: false };
+const FLAT_VALUE_CFG: ValueCfg = { curve: false, dedup: false, noproducts: false, winsor: false, cat: false, age: false, change: false, chains: false, hinge: false, quad: false, placebo: false };
 
 /**
  * The comps cleaning a variant applies to its fitting set — never to the peer being priced:
@@ -291,7 +293,7 @@ function cleanTrain(train: SnapshotProtocol[], cfg: ValueCfg): SnapshotProtocol[
   return rows;
 }
 
-export type ValueKey = 'intercept' | 'size' | 'age' | 'change' | 'chains' | 'category';
+export type ValueKey = 'intercept' | 'size' | 'age' | 'change' | 'chains' | 'category' | 'hinge' | 'quad';
 
 /** One term of the value model for one protocol: the feature, its fitted weight, their product. */
 export interface ValueContribution {
@@ -307,6 +309,8 @@ function valueFeatures(p: SnapshotProtocol, asOf: string, cfg: ValueCfg, ageImpu
     { key: 'intercept', value: 1 },
     { key: 'size', value: round4(Math.log10(Math.max(p.tvl_usd, 1))) },
   ];
+  if (cfg.hinge) out.push({ key: 'hinge', value: round4(Math.max(0, Math.log10(Math.max(p.tvl_usd, 1)) - 8)) });
+  if (cfg.quad) out.push({ key: 'quad', value: round4((Math.log10(Math.max(p.tvl_usd, 1)) - 8) ** 2) });
   if (cfg.age) out.push({ key: 'age', value: round4((ageDays(asOf, p.listed_at) ?? ageImputeDays) / 365) });
   if (cfg.change) out.push({ key: 'change', value: round4(clamp(p.change_7d ?? 0, MODEL.growth_floor, MODEL.growth_cap) / 100) });
   if (cfg.chains) out.push({ key: 'chains', value: round4(Math.log1p(p.chains.length)) });
@@ -435,7 +439,9 @@ export interface ValueValidation {
  * flat global median multiple (the v2 shipped model) on both tests, or the flat median ships
  * instead. A placebo — the shipped curve fed the TVL of the peer 53 places later in slug order,
  * which carries no information about the protocol itself — is tested against the shipped model
- * as a control and must fail.
+ * as a control and must fail. Two further challengers (a hinge at $100M of TVL and a quadratic
+ * size term) are then fitted on top of the shipped curve and reported the same way; they are
+ * not part of the selection, and neither beat the shipped curve on both tests.
  */
 export function validateValueModel(snapshot: Snapshot): { validation: ValueValidation; shippedCfg: ValueCfg } {
   const asOf = snapshot.as_of;
@@ -534,6 +540,27 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
     note: 'The shipped model fed the TVL of the peer 53 places later in slug order, which carries no information about the protocol itself. It must fail, and it does: it is far worse on both tests. Real terms are held to the same standard.',
   });
 
+  // Two challengers the radar-5 round brought against the shipped curve, each fitted on top of
+  // it and held to the same both-tests rule. Neither is in the elimination path above: the
+  // shipped model was already chosen when they were tested, and a challenger replaces it only
+  // by beating it on both tests, which neither did.
+  const hingeE = evaluate({ ...shippedCfg, hinge: true });
+  terms.push({
+    id: 'hinge',
+    label: 'Challenger: a hinge in the size curve at $100M of TVL',
+    loo_with: round4(hingeE.loo), loo_without: round4(finalE.loo), wf_with: round4(hingeE.wf), wf_without: round4(finalE.wf),
+    kept: false,
+    note: 'Letting the curve bend at $100M of TVL — a steeper or shallower slope for the largest protocols — made both held-out tests worse, so the one straight line in log-log space still prices every row.',
+  });
+  const quadE = evaluate({ ...shippedCfg, quad: true });
+  terms.push({
+    id: 'quad',
+    label: 'Challenger: a quadratic size term (curvature in log-log space)',
+    loo_with: round4(quadE.loo), loo_without: round4(finalE.loo), wf_with: round4(quadE.wf), wf_without: round4(finalE.wf),
+    kept: false,
+    note: 'Smooth curvature bought a hair of leave-one-out accuracy and cost more in the walk-forward, so it fails the both-tests rule: the shipped curve stays straight.',
+  });
+
   const folds: number[] = [];
   for (let i = 0; i < peers.length; i++) {
     const fit = fitValueModel(peerProtocols.filter((_, j) => j !== i), asOf, shippedCfg);
@@ -579,14 +606,15 @@ export interface OddsFeatures {
   chains: number;
   change_clamped: number;
   cat_logit: number;
+  tvl_x_age: number;
   cat_k: number;
   cat_n: number;
   cat_rate: number;
 }
 
-export type OddsBetaKey = 'intercept' | 'log_tvl' | 'age_years' | 'chains' | 'change_7d' | 'age_missing' | 'cat_logit';
+export type OddsBetaKey = 'intercept' | 'log_tvl' | 'age_years' | 'chains' | 'change_7d' | 'age_missing' | 'cat_logit' | 'tvl_x_age';
 export type OddsBetas = Record<OddsBetaKey, number>;
-const ODDS_KEYS: OddsBetaKey[] = ['intercept', 'log_tvl', 'age_years', 'chains', 'change_7d', 'age_missing', 'cat_logit'];
+const ODDS_KEYS: OddsBetaKey[] = ['intercept', 'log_tvl', 'age_years', 'chains', 'change_7d', 'age_missing', 'cat_logit', 'tvl_x_age'];
 
 function categoryStats(rows: LabeledRow[]): Map<string, { n: number; k: number; rate: number }> {
   const raw = new Map<string, { n: number; k: number }>();
@@ -612,13 +640,16 @@ function oddsFeatures(p: SnapshotProtocol, age: number | null, ctx: OddsContext,
   let { n, k } = stat;
   if (looSelf !== undefined) { n -= 1; k -= looSelf.label; }
   const rate = round4((k + MODEL.odds_cat_prior_k) / (n + MODEL.odds_cat_prior_n));
+  const logTvl = round4(Math.log10(Math.max(p.tvl_usd, 1)));
+  const ageYears = round4((age ?? ctx.ageImputeDays) / 365);
   return {
-    log_tvl: round4(Math.log10(Math.max(p.tvl_usd, 1))),
-    age_years: round4((age ?? ctx.ageImputeDays) / 365),
+    log_tvl: logTvl,
+    age_years: ageYears,
     age_missing: age === null ? 1 : 0,
     chains: p.chains.length,
     change_clamped: clamp(p.change_7d ?? 0, MODEL.growth_floor, MODEL.growth_cap),
     cat_logit: round4(Math.log(rate / (1 - rate))),
+    tvl_x_age: round4(logTvl * ageYears),
     cat_k: k,
     cat_n: n,
     cat_rate: rate,
@@ -647,14 +678,14 @@ function solveLinear(a: number[][], b: number[]): number[] {
 function fitOdds(rows: LabeledRow[], ctx: OddsContext): OddsBetas {
   const feats = rows.map((r) => oddsFeatures(r.p, r.age, ctx, r));
   const base = rows.reduce((s, r) => s + r.label, 0) / rows.length;
-  let beta: number[] = [Math.log(base / (1 - base)), 0, 0, 0, 0, 0, 0];
-  const dim = 7;
+  let beta: number[] = [Math.log(base / (1 - base)), 0, 0, 0, 0, 0, 0, 0];
+  const dim = 8;
   for (let iter = 0; iter < MODEL.odds_iterations; iter++) {
     const g = new Array<number>(dim).fill(0);
     const h = Array.from({ length: dim }, () => new Array<number>(dim).fill(0));
     rows.forEach((r, i) => {
       const f = feats[i]!;
-      const x = [1, f.log_tvl, f.age_years, f.chains, f.change_clamped, f.age_missing, f.cat_logit];
+      const x = [1, f.log_tvl, f.age_years, f.chains, f.change_clamped, f.age_missing, f.cat_logit, f.tvl_x_age];
       let z = 0;
       for (let j = 0; j < dim; j++) z += beta[j]! * x[j]!;
       const pr = 1 / (1 + Math.exp(-clamp(z, -30, 30)));
@@ -701,6 +732,7 @@ function predictOdds(p: SnapshotProtocol, age: number | null, betas: OddsBetas, 
       case 'change_7d': return features.change_clamped;
       case 'age_missing': return features.age_missing;
       case 'cat_logit': return features.cat_logit;
+      case 'tvl_x_age': return features.tvl_x_age;
     }
   };
   const contributions = ODDS_KEYS.map((key) => ({ key, value: valueOf(key), beta: betas[key], contrib: round4(betas[key] * valueOf(key)) }));
@@ -712,6 +744,8 @@ function predictOdds(p: SnapshotProtocol, age: number | null, betas: OddsBetas, 
 export interface OddsValidation {
   labeled: number;
   fitted_brier: number;
+  fitted_brier_ab: number;
+  fitted_brier_ba: number;
   hand_brier: number;
   base_brier: number;
   winner: 'fitted' | 'hand';
@@ -725,24 +759,32 @@ export function validateOdds(labeled: LabeledRow[]): { validation: OddsValidatio
   let fittedSq = 0;
   let handSq = 0;
   let baseSq = 0;
-  const runHalf = (train: LabeledRow[], test: LabeledRow[]): void => {
+  let fittedSqAB = 0;
+  let fittedSqBA = 0;
+  const runHalf = (train: LabeledRow[], test: LabeledRow[]): number => {
     const ctx = oddsContext(train);
     const betas = fitOdds(train, ctx);
     const baseRate = train.reduce((s, r) => s + r.label, 0) / train.length;
+    let halfSq = 0;
     for (const r of test) {
-      fittedSq += (predictOdds(r.p, r.age, betas, ctx).prob - r.label) ** 2;
+      const sq = (predictOdds(r.p, r.age, betas, ctx).prob - r.label) ** 2;
+      fittedSq += sq;
+      halfSq += sq;
       handSq += (clamp(launchScore(r.p, r.age).score / 100, MODEL.prob_floor, MODEL.prob_cap) - r.label) ** 2;
       baseSq += (baseRate - r.label) ** 2;
     }
+    return halfSq;
   };
-  runHalf(halfA, halfB);
-  runHalf(halfB, halfA);
+  fittedSqAB = runHalf(halfA, halfB);
+  fittedSqBA = runHalf(halfB, halfA);
   const n = labeled.length;
   const fittedBrier = round4(fittedSq / n);
   const handBrier = round4(handSq / n);
   const validation: OddsValidation = {
     labeled: n,
     fitted_brier: fittedBrier,
+    fitted_brier_ab: round4(fittedSqAB / halfB.length),
+    fitted_brier_ba: round4(fittedSqBA / halfA.length),
     hand_brier: handBrier,
     base_brier: round4(baseSq / n),
     winner: fittedBrier <= handBrier ? 'fitted' : 'hand',

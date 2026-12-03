@@ -40,7 +40,7 @@ button, input, select { font: inherit; color: inherit; }
 /* panels */
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-top: 16px; }
 .model { padding: 16px 18px; }
-.model h2, .detail-section h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .8px; margin: 0 0 8px; color: var(--text); }
+.model h2, .detail-section h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .8px; margin: 0 0 6px; color: var(--text); }
 .model p { margin: 6px 0; color: var(--muted); font-size: 13px; }
 .formula { font-family: var(--mono); font-size: 13px; background: var(--panel2); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; padding: 10px 12px; margin: 10px 0; overflow-x: auto; white-space: nowrap; }
 .model .cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 10px; }
@@ -89,12 +89,12 @@ td .name .sub { display: block; }
 /* detail dialog */
 dialog.detail { background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: 12px; width: min(680px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; padding: 0; }
 dialog.detail::backdrop { background: rgba(3, 6, 10, .72); }
-.detail-head { display: flex; justify-content: space-between; align-items: start; gap: 12px; padding: 18px 20px 0; }
+.detail-head { display: flex; justify-content: space-between; align-items: start; gap: 12px; padding: 14px 20px 0; }
 .detail-head h2 { margin: 2px 0 4px; font-size: 21px; }
 .close { background: var(--panel2); border: 1px solid var(--line2); border-radius: 7px; padding: 6px 12px; cursor: pointer; flex: none; }
-.detail-section { padding: 14px 20px 4px; }
+.detail-section { padding: 9px 20px 2px; }
 .detail-section:last-child { padding-bottom: 20px; }
-.equation { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 18px; }
+.equation { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 18px; }
 .equation div { display: flex; justify-content: space-between; border-bottom: 1px dashed var(--line); padding: 4px 0; }
 .equation span { color: var(--muted); font-size: 12px; }
 .equation b { font-family: var(--mono); font-weight: 600; }
@@ -103,9 +103,14 @@ dialog.detail::backdrop { background: rgba(3, 6, 10, .72); }
 .parts .prow { display: grid; grid-template-columns: 118px 1fr 44px; gap: 10px; align-items: center; padding: 3px 0; font-size: 12px; color: var(--muted); }
 .parts .prow b { font-family: var(--mono); color: var(--text); text-align: right; font-weight: 600; }
 ol.steps { margin: 6px 0 0; padding-left: 20px; }
-ol.steps li { margin-bottom: 10px; }
+ol.steps li { margin-bottom: 5px; }
 ol.steps b { display: block; font-weight: 500; }
 ol.steps .cost { color: var(--accent); font-size: 12px; font-family: var(--mono); }
+/* v3 cover: top-10 strip and the fitted-curve chart */
+.topboard caption { caption-side: top; text-align: left; color: var(--faint); font-size: 12px; padding: 0 0 8px; white-space: normal; }
+.chart { margin-top: 12px; }
+.chart svg { display: block; width: 100%; height: auto; }
+
 /* v2 cover: validation cards, accounting strip, evidence table, verdicts */
 .cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 14px; }
 .cards .fact b { font-size: 17px; }
@@ -113,6 +118,7 @@ ol.steps .cost { color: var(--accent); font-size: 12px; font-family: var(--mono)
 .acct { margin-top: 10px; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 12.5px; color: var(--muted); }
 .acct b { color: var(--accent); font-family: var(--mono); font-weight: 600; }
 .evidence .evtable { min-width: 720px; }
+.evidence .evtable td, .evidence .evtable th { padding-top: 6px; padding-bottom: 6px; }
 .evidence .evtable td { white-space: normal; }
 .evidence .evtable td.num, .evidence .evtable th { white-space: nowrap; }
 .evidence td b { font-size: 13px; }
