@@ -258,11 +258,18 @@
     var v = DATA.validation, o = DATA.odds_model.validation;
     function x(n) { return 'x' + n.toFixed(3); }
     function row(label, note, c1, c2, c3, c4, verdict, cls) {
-      return el('tr', { class: 'evrow' },
-        el('td', null, el('b', { text: label }), el('span', { class: 'sub block', text: note })),
+      // Two stacked rows per term, returned as one fragment: the figures on a single
+      // line, the note full-width beneath them. Same words and numbers as the one-row
+      // layout; the stack is what lets all 21 rows fit a single 1440px frame.
+      var frag = document.createDocumentFragment();
+      frag.appendChild(el('tr', { class: 'evrow' },
+        el('td', null, el('b', { text: label })),
         el('td', { class: 'num', text: c1 }), el('td', { class: 'num', text: c2 }),
         el('td', { class: 'num', text: c3 }), el('td', { class: 'num', text: c4 }),
-        el('td', null, el('span', { class: 'verdict ' + cls, text: verdict })));
+        el('td', null, el('span', { class: 'verdict ' + cls, text: verdict }))));
+      frag.appendChild(el('tr', { class: 'evnote' },
+        el('td', { colspan: '6' }, el('span', { class: 'sub block', text: note }))));
+      return frag;
     }
     var body = el('tbody');
     v.terms.forEach(function (t) {
