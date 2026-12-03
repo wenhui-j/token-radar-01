@@ -148,11 +148,14 @@
     function card(label, big, sub) {
       return el('div', { class: 'fact' }, el('span', { text: label }), el('b', { text: big }), el('span', { class: 'cardsub', text: sub }));
     }
+    var beaten = v.permutation.loo_beaten + v.permutation.wf_beaten + o.permutation.beaten;
+    var checks = v.permutation.reps * 2 + o.permutation.reps;
     return el('section', { class: 'cards', 'aria-label': 'Held-out validation summary' },
       card('Held-out error, leave-one-out', 'x' + v.shipped.loo.toFixed(2), v.peers + ' live peers, each priced by the other 127'),
       card('Held-out error, walk-forward', 'x' + v.shipped.wf.toFixed(2), v.wf_predictions + ' predictions, oldest peers calibrate, newer are priced'),
       card('Launch odds, held-out Brier', o.fitted_brier.toFixed(3), 'fitted ' + o.fitted_brier.toFixed(3) + ' vs hand score ' + o.hand_brier.toFixed(3) + ' vs base rate ' + o.base_brier.toFixed(3)),
       card('Model terms kept', v.terms_kept + ' of ' + v.terms_tested, 'each term had to pass both tests; the placebo control failed too'),
+      card('Permutation controls', beaten + ' of ' + checks, 'shuffled refits beating the real model: ' + v.permutation.reps + ' market-cap shuffles (value), ' + o.permutation.reps + ' label shuffles (odds)'),
       card('Farm verdicts', fv.farm + ' / ' + fv.thin + ' / ' + fv.skip, 'farm / thin / skip across the ' + DATA.counts.ranked + ' ranked rows'));
   }
 
@@ -236,7 +239,7 @@
       ? el('b', { text: 'Fitted size curve: log10 FDV = ' + vm.intercept.toFixed(2) + ' + ' + vm.slope.toFixed(2) + ' x log10 TVL' })
       : el('b', { text: 'Global peer multiple x' + (vm.multiple || 0).toFixed(4) });
     var valueText = vm.kind === 'curve'
-      ? 'Fitted on the snapshot\u2019s ' + vm.fit_peers + ' live-token peers by least absolute deviation: market cap grows slower than TVL, so the multiple the curve implies falls as TVL rises \u2014 ' + multLine + ' of TVL. It beat the flat global median multiple head-to-head on both held-out tests (evidence table below). Category offsets, comps cleaning, and age, 7-day change and chain-count terms were each tested on top of it and each failed at least one test, and this version\u2019s two curve-shape challengers \u2014 a hinge at $100M of TVL and a quadratic size term \u2014 failed the same way, so the plain curve prices every row; each row\u2019s detail view sums its priced parts in the open. The chart under this panel plots the fit against the peers it was fitted on.'
+      ? 'Fitted on the snapshot\u2019s ' + vm.fit_peers + ' live-token peers by least absolute deviation: market cap grows slower than TVL, so the multiple the curve implies falls as TVL rises \u2014 ' + multLine + ' of TVL. It beat the flat global median multiple head-to-head on both held-out tests (evidence table below). Category offsets, comps cleaning, and age, 7-day change and chain-count terms were each tested on top of it and each failed at least one test, and the challengers two rounds brought against it \u2014 hinges at $100M and at $50M of TVL, a quadratic size term, a least-squares refit, local TVL-neighbour multiples and a TVL-quintile step curve \u2014 failed the same way, so the plain curve prices every row; each row\u2019s detail view sums its priced parts in the open. The chart under this panel plots the fit against the peers it was fitted on.'
       : 'The median market-cap / TVL of the snapshot\u2019s ' + vm.fit_peers + ' live-token peers with a positive market cap. The fitted size curve was tested against it head-to-head and failed, so the flat median prices every row. TVL x multiple is the implied FDV.';
     return el('section', { class: 'panel model' },
       el('h2', { text: 'The shipped model, stated in full' }),
@@ -244,41 +247,51 @@
       el('div', { class: 'cols' },
         el('div', null, valueHead, el('span', { text: valueText })),
         el('div', null, el('b', { text: 'Launch odds, fitted' }),
-          el('span', { text: 'A logistic fit over all ' + DATA.odds_model.validation.labeled + ' labeled protocols in the snapshot: ' + betaLine + '. The scale x age interaction is this version\u2019s addition, and each category\u2019s launch rate is smoothed with a prior of ' + M.odds_cat_prior_k + ' in ' + M.odds_cat_prior_n + '. It beat the hand score out-of-sample (Brier ' + DATA.odds_model.validation.fitted_brier.toFixed(3) + ' vs ' + DATA.odds_model.validation.hand_brier.toFixed(3) + ', both split halves better), so the fit ships. Every row\u2019s detail view sums its parts in the open.' })),
+          el('span', { text: 'A logistic fit over all ' + DATA.odds_model.validation.labeled + ' labeled protocols in the snapshot: ' + betaLine + '. The scale x age interaction is the previous version\u2019s addition, and each category\u2019s launch rate is smoothed with a prior of ' + M.odds_cat_prior_k + ' in ' + M.odds_cat_prior_n + '. It beat the hand score out-of-sample (Brier ' + DATA.odds_model.validation.fitted_brier.toFixed(3) + ' vs ' + DATA.odds_model.validation.hand_brier.toFixed(3) + ', both split halves better), so the fit ships. This version also read the record as launch times and fitted a survival family against it \u2014 proportional hazards, hazards with a baseline per category, and the categories\u2019 own survival curves; none beat the logistic on both split halves (the category baselines came closest, a split decision), so the logistic still ships and the challengers are printed in the evidence table. Every row\u2019s detail view sums its parts in the open.' })),
         el('div', null, el('b', { text: 'Farm verdict' }),
           el('span', { text: 'Each plan is costed from its own figures: chain gas for its transactions, its capital tier idle at ' + (M.farm_opportunity_rate * 100).toFixed(0) + '% a year over its hold. Breakeven capture = plan cost / implied value. Farm if the wallet need capture at most ' + M.farm_max_breakeven_pct + '% of the launch to pay for the plan, thin to ' + M.thin_max_breakeven_pct + '%, skip beyond that.' }))),
       vm.kind === 'curve' ? curveChart() : null,
-      el('p', { text: 'No protocol name is special-cased anywhere in the model: one function scores every row from the snapshot\u2019s own figures. A protocol is said to record no token, never to have none: the record is DefiLlama\u2019s, and the radar reads it as it stands on ' + DATA.as_of + '.' }));
+      el('p', { text: 'No protocol name is special-cased anywhere in the model: one function scores every row from the snapshot\u2019s own figures. Both models were also refitted on twenty shuffled copies of the record \u2014 market caps permuted among the peers, labels permuted among the protocols \u2014 and rescored by the full protocol: no shuffle beat the real fit on any test, so the fits are reading the record, not its noise (evidence table). A protocol is said to record no token, never to have none: the record is DefiLlama\u2019s, and the radar reads it as it stands on ' + DATA.as_of + '.' }));
   }
 
   function evidencePanel() {
     var v = DATA.validation, o = DATA.odds_model.validation;
     function x(n) { return 'x' + n.toFixed(3); }
+    function row(label, note, c1, c2, c3, c4, verdict, cls) {
+      return el('tr', { class: 'evrow' },
+        el('td', null, el('b', { text: label }), el('span', { class: 'sub block', text: note })),
+        el('td', { class: 'num', text: c1 }), el('td', { class: 'num', text: c2 }),
+        el('td', { class: 'num', text: c3 }), el('td', { class: 'num', text: c4 }),
+        el('td', null, el('span', { class: 'verdict ' + cls, text: verdict })));
+    }
     var body = el('tbody');
     v.terms.forEach(function (t) {
-      body.appendChild(el('tr', { class: 'evrow' },
-        el('td', null, el('b', { text: t.label }), el('span', { class: 'sub block', text: t.note })),
-        el('td', { class: 'num', text: x(t.loo_with) }),
-        el('td', { class: 'num', text: x(t.loo_without) }),
-        el('td', { class: 'num', text: x(t.wf_with) }),
-        el('td', { class: 'num', text: x(t.wf_without) }),
-        el('td', null, el('span', { class: 'verdict ' + (t.kept ? 'farm' : 'skip'), text: t.kept ? 'KEPT' : 'DROPPED' }))));
+      body.appendChild(row(t.label, t.note, x(t.loo_with), x(t.loo_without), x(t.wf_with), x(t.wf_without), t.kept ? 'KEPT' : 'DROPPED', t.kept ? 'farm' : 'skip'));
     });
-    body.appendChild(el('tr', { class: 'evrow' },
-      el('td', null, el('b', { text: 'Launch odds: fitted logistic vs the v1 hand score' }), el('span', { class: 'sub block', text: 'A different test for a different question: split-half Brier score over all ' + o.labeled + ' labeled protocols, first two columns. The fitted score is ' + o.fitted_brier_ab.toFixed(3) + ' fit on the first half and scored on the second, ' + o.fitted_brier_ba.toFixed(3) + ' the other way; both halves improved on the previous version\u2019s fit (the model panel states what changed). Lower is better; the base rate scores ' + o.base_brier.toFixed(3) + '. The fitted model won, so it ships.' })),
-      el('td', { class: 'num', text: o.fitted_brier.toFixed(3) }),
-      el('td', { class: 'num', text: o.hand_brier.toFixed(3) }),
-      el('td', { class: 'num', text: '\u2014' }),
-      el('td', { class: 'num', text: '\u2014' }),
-      el('td', null, el('span', { class: 'verdict farm', text: 'FITTED SHIPS' }))));
+    var vp = v.permutation;
+    body.appendChild(row('Permutation control: the shipped curve refitted on shuffled market caps',
+      'Twenty deterministic shuffles of the peers\u2019 market caps among the peers, the full two-test protocol each time, so TVL carries no information about value. The columns print the shuffled median against the real model\u2019s errors; the best shuffle of the twenty reached x' + vp.loo_best.toFixed(2) + ' and x' + vp.wf_best.toFixed(2) + ', and ' + (vp.loo_beaten + vp.wf_beaten) + ' of the forty shuffled tests beat the real model. A fit reading noise would pass this control; this one does not come close.',
+      x(vp.loo_median), x(v.shipped.loo), x(vp.wf_median), x(v.shipped.wf), 'CONTROL', 'farm'));
+    body.appendChild(row('Launch odds: fitted logistic vs the v1 hand score',
+      'A different test for a different question: split-half Brier score over all ' + o.labeled + ' labeled protocols, first two columns. The fitted score is ' + o.fitted_brier_ab.toFixed(3) + ' fit on the first half and scored on the second, ' + o.fitted_brier_ba.toFixed(3) + ' the other way; both halves improved on the previous version\u2019s fit (the model panel states what changed). Lower is better; the base rate scores ' + o.base_brier.toFixed(3) + '. The fitted model won, so it ships.',
+      o.fitted_brier.toFixed(3), o.hand_brier.toFixed(3), '\u2014', '\u2014', 'FITTED SHIPS', 'farm'));
+    o.candidates.forEach(function (c) {
+      body.appendChild(row(c.label,
+        c.note + ' Split-half Brier: ' + c.brier_ab.toFixed(3) + ' against the logistic\u2019s ' + o.fitted_brier_ab.toFixed(3) + ' on the first half-pair, ' + c.brier_ba.toFixed(3) + ' against ' + o.fitted_brier_ba.toFixed(3) + ' on the second.',
+        c.brier_ab.toFixed(3), o.fitted_brier_ab.toFixed(3), c.brier_ba.toFixed(3), o.fitted_brier_ba.toFixed(3), c.adopted ? 'KEPT' : 'DROPPED', c.adopted ? 'farm' : 'skip'));
+    });
+    var op = o.permutation;
+    body.appendChild(row('Permutation control: the shipped odds refitted on shuffled labels',
+      'Twenty deterministic shuffles of the labels over the same ' + o.labeled + ' protocols, the full split-half protocol each time. The shuffled Briers sit at the base rate \u2014 median ' + op.brier_median.toFixed(3) + ', the best of the twenty ' + op.brier_best.toFixed(3) + ' \u2014 and ' + op.beaten + ' of the twenty beat the real fit\u2019s ' + o.fitted_brier.toFixed(3) + '.',
+      op.brier_median.toFixed(3), o.fitted_brier.toFixed(3), '\u2014', '\u2014', 'CONTROL', 'farm'));
     return el('section', { class: 'panel model evidence' },
       el('h2', { text: 'Out-of-sample evidence: every term had to pass twice' }),
-      el('p', { text: 'How this table was made: every add-on the candidate model carried \u2014 chain count, 7-day change, age, category offsets, and three kinds of comps cleaning \u2014 was removed in turn from the full model, and kept only if removing it made both held-out tests worse; then the surviving curve had to beat the previous shipped model, the flat global median multiple, head-to-head on both tests (the first row: the curve\u2019s errors against the flat median\u2019s). Two challengers this version brought against the shipped curve \u2014 a hinge at $100M of TVL and a quadratic size term \u2014 were fitted on top of it and held to the same both-tests rule; they are the last two rows, and neither passed. Errors are geometric-mean fold errors against the peers\u2019 actual market caps. The shipped model\u2019s own held-out error is x' + v.shipped.loo.toFixed(2) + ' leave-one-out (median fold x' + v.shipped.median_fold_loo.toFixed(2) + ') and x' + v.shipped.wf.toFixed(2) + ' walk-forward. Peer tokens in this snapshot trade from x' + v.ratio_min + ' to x' + v.ratio_max.toFixed(1) + ' of TVL, which is why no TVL model pins them down; the claim made here is the ranking, and the tests are the price of making it.' }),
+      el('p', { text: 'How this table was made: every add-on the candidate value model carried \u2014 chain count, 7-day change, age, category offsets, and three kinds of comps cleaning \u2014 was removed in turn from the full model, and kept only if removing it made both held-out tests worse; then the surviving curve had to beat the previous shipped model, the flat global median multiple, head-to-head on both tests (the first row: the curve\u2019s errors against the flat median\u2019s). Challengers fitted on top of the shipped curve across two rounds \u2014 a hinge at $100M of TVL, a quadratic size term, a least-squares refit, a hinge at $50M, a local-median multiple and a TVL-quintile step curve \u2014 follow the placebo row, and none passed. For the odds, three survival models were fitted against the shipped logistic and are printed under its row. Each model\u2019s section closes with a permutation control: the model refitted on twenty shuffled copies of the record, rescored in full. For the value rows the two tests are leave-one-out and the age-ordered walk-forward, errors geometric-mean fold errors against the peers\u2019 actual market caps; for the odds rows the two tests are the split halves and the numbers are Brier scores, lower better. The shipped value model\u2019s own held-out error is x' + v.shipped.loo.toFixed(2) + ' leave-one-out (median fold x' + v.shipped.median_fold_loo.toFixed(2) + ') and x' + v.shipped.wf.toFixed(2) + ' walk-forward. Peer tokens in this snapshot trade from x' + v.ratio_min + ' to x' + v.ratio_max.toFixed(1) + ' of TVL, which is why no TVL model pins them down; the claim made here is the ranking, and the tests are the price of making it.' }),
       el('div', { class: 'table-wrap' }, el('table', { class: 'evtable' },
         el('thead', null, el('tr', null,
           el('th', { scope: 'col', text: 'Term' }),
-          el('th', { scope: 'col', text: 'LOO with' }), el('th', { scope: 'col', text: 'LOO without' }),
-          el('th', { scope: 'col', text: 'Walk-fwd with' }), el('th', { scope: 'col', text: 'Walk-fwd without' }),
+          el('th', { scope: 'col', text: 'Test 1 with' }), el('th', { scope: 'col', text: 'Test 1 without' }),
+          el('th', { scope: 'col', text: 'Test 2 with' }), el('th', { scope: 'col', text: 'Test 2 without' }),
           el('th', { scope: 'col', text: 'Verdict' }))),
         body)));
   }

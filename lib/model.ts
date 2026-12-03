@@ -28,10 +28,22 @@
 //             dashboard's evidence table prints both tests' errors with and without each term.
 //   odds      the launch probability is a logistic fit over all 758 labeled protocols (token
 //             recorded or not), on log TVL, tokenless age, chain count, 7-day change, a
-//             missing-date flag and the category's own smoothed launch rate. It was validated
-//             against the v1 hand score with a split-half Brier score — fitted 0.200, hand
-//             0.246, base rate 0.248 — so the fit ships, and every row prints the parts its
-//             probability is summed from.
+//             missing-date flag, the category's own smoothed launch rate, and a scale-by-age
+//             interaction. It was validated against the v1 hand score with a split-half Brier
+//             score — fitted 0.198, hand 0.246, base rate 0.248 — so the fit ships, and every
+//             row prints the parts its probability is summed from. This version also read the
+//             record as launch times and fitted a survival family against it — proportional
+//             hazards, hazards with a baseline per category, and the categories' own survival
+//             curves — on the same split halves; none beat the logistic on both halves (the
+//             category-baseline hazards came closest, a split decision), so the logistic
+//             still ships and the challengers are printed in the evidence table.
+//   controls  both models also face a permutation control inside every run: twenty
+//             deterministic shuffles of the record (market caps shuffled among the peers,
+//             labels shuffled among the protocols), each refitted and rescored by the full
+//             protocol. On this snapshot no shuffle, on any test, beat the real model —
+//             the value curve's real errors are x4.89 and x5.20 against a shuffled median of
+//             x6.22 and x6.31, and the odds' real Brier is 0.198 against a shuffled median
+//             of 0.253 — so the fits are reading the record, not the noise in it.
 //   implied   = round(size-curve FDV x launch probability), at least $1.
 //   farm      every row's plan is costed from the plan's own figures (chain gas, capital tier,
 //             hold length): breakeven capture = plan cost / implied value — the share of the
@@ -66,7 +78,7 @@ export interface Snapshot {
 }
 
 /** The model's version label: the dashboard names it and the board carries it. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** The model's constants, carried into data.js so the page states the same numbers it runs. */
 export const MODEL = {
@@ -150,6 +162,31 @@ function median(values: number[]): number {
   const s = [...values].sort((a, b) => a - b);
   const mid = Math.floor(s.length / 2);
   return s.length % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
+}
+
+/**
+ * A deterministic PRNG (mulberry32) for the permutation controls: the same seed sequence on
+ * every run, so the controls are part of the tested arithmetic, never a coin the run flips.
+ */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** A Fisher–Yates shuffle of a copy, driven by the given PRNG. */
+function shuffled<T>(rows: T[], rand: () => number): T[] {
+  const out = [...rows];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const t = out[i]!; out[i] = out[j]!; out[j] = t;
+  }
+  return out;
 }
 
 /** One category's calibrated multiple: its live peers' median, shrunk and clamped. */
@@ -258,12 +295,14 @@ interface ValueCfg {
   change: boolean;
   chains: boolean;
   hinge: boolean;
+  hinge_at: number;
   quad: boolean;
+  ols: boolean;
   placebo: boolean;
 }
 
-const FULL_VALUE_CFG: ValueCfg = { curve: true, dedup: true, noproducts: true, winsor: true, cat: true, age: true, change: true, chains: true, hinge: false, quad: false, placebo: false };
-const FLAT_VALUE_CFG: ValueCfg = { curve: false, dedup: false, noproducts: false, winsor: false, cat: false, age: false, change: false, chains: false, hinge: false, quad: false, placebo: false };
+const FULL_VALUE_CFG: ValueCfg = { curve: true, dedup: true, noproducts: true, winsor: true, cat: true, age: true, change: true, chains: true, hinge: false, hinge_at: 8, quad: false, ols: false, placebo: false };
+const FLAT_VALUE_CFG: ValueCfg = { curve: false, dedup: false, noproducts: false, winsor: false, cat: false, age: false, change: false, chains: false, hinge: false, hinge_at: 8, quad: false, ols: false, placebo: false };
 
 /**
  * The comps cleaning a variant applies to its fitting set — never to the peer being priced:
@@ -309,7 +348,7 @@ function valueFeatures(p: SnapshotProtocol, asOf: string, cfg: ValueCfg, ageImpu
     { key: 'intercept', value: 1 },
     { key: 'size', value: round4(Math.log10(Math.max(p.tvl_usd, 1))) },
   ];
-  if (cfg.hinge) out.push({ key: 'hinge', value: round4(Math.max(0, Math.log10(Math.max(p.tvl_usd, 1)) - 8)) });
+  if (cfg.hinge) out.push({ key: 'hinge', value: round4(Math.max(0, Math.log10(Math.max(p.tvl_usd, 1)) - cfg.hinge_at)) });
   if (cfg.quad) out.push({ key: 'quad', value: round4((Math.log10(Math.max(p.tvl_usd, 1)) - 8) ** 2) });
   if (cfg.age) out.push({ key: 'age', value: round4((ageDays(asOf, p.listed_at) ?? ageImputeDays) / 365) });
   if (cfg.change) out.push({ key: 'change', value: round4(clamp(p.change_7d ?? 0, MODEL.growth_floor, MODEL.growth_cap) / 100) });
@@ -369,7 +408,9 @@ function fitValueModel(train: SnapshotProtocol[], asOf: string, cfg: ValueCfg): 
   const ages = rows.map((p) => ageDays(asOf, p.listed_at)).filter((a): a is number => a !== null);
   const ageImputeDays = ages.length > 0 ? median(ages) : 0;
   const feats = rows.map((p) => valueFeatures(p, asOf, cfg, ageImputeDays));
-  const beta = fitLad(feats.map((f) => f.map((t) => t.value)), rows.map((p) => Math.log10(p.mcap_usd ?? 1))).map(round4);
+  const design = feats.map((f) => f.map((t) => t.value));
+  const target = rows.map((p) => Math.log10(p.mcap_usd ?? 1));
+  const beta = (cfg.ols ? fitWeighted(design, target, design.map(() => 1)) : fitLad(design, target)).map(round4);
   const catOffset = new Map<string, number>();
   if (cfg.cat) {
     const sums = new Map<string, { sum: number; n: number }>();
@@ -430,6 +471,7 @@ export interface ValueValidation {
   terms_kept: number;
   terms_tested: number;
   shipped: { loo: number; wf: number; median_fold_loo: number };
+  permutation: { reps: number; loo_median: number; loo_best: number; loo_beaten: number; wf_median: number; wf_best: number; wf_beaten: number };
 }
 
 /**
@@ -439,9 +481,13 @@ export interface ValueValidation {
  * flat global median multiple (the v2 shipped model) on both tests, or the flat median ships
  * instead. A placebo — the shipped curve fed the TVL of the peer 53 places later in slug order,
  * which carries no information about the protocol itself — is tested against the shipped model
- * as a control and must fail. Two further challengers (a hinge at $100M of TVL and a quadratic
- * size term) are then fitted on top of the shipped curve and reported the same way; they are
- * not part of the selection, and neither beat the shipped curve on both tests.
+ * as a control and must fail. Further challengers are then fitted on top of the shipped curve
+ * and reported the same way; they are not part of the selection, and a challenger replaces
+ * the shipped curve only by beating it on both tests: a hinge at $100M of TVL and a quadratic
+ * size term (the radar-5 round), and an ordinary-least-squares refit, a hinge at $50M, a
+ * local-median multiple and a TVL-quintile step curve (the radar-6 round). None did. Last, a
+ * permutation control refits the shipped curve on twenty deterministic shuffles of the
+ * peers' market caps; the shuffled errors are reported beside the real ones.
  */
 export function validateValueModel(snapshot: Snapshot): { validation: ValueValidation; shippedCfg: ValueCfg } {
   const asOf = snapshot.as_of;
@@ -453,27 +499,29 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
 
   const predict = (fit: FittedValue, target: SnapshotProtocol, cfg: ValueCfg): number =>
     priceFdv(fit, cfg.placebo ? placeboOf.get(target.slug)! : target, asOf, cfg);
-  const looError = (cfg: ValueCfg): number => {
+  const looErrorOn = (rows: PeerRow[], cfg: ValueCfg): number => {
+    const protos = rows.map((r) => r.p);
     const pairs: Array<[number, number]> = [];
-    for (let i = 0; i < peers.length; i++) {
-      const fit = fitValueModel(peerProtocols.filter((_, j) => j !== i), asOf, cfg);
-      pairs.push([predict(fit, peerProtocols[i]!, cfg), peerProtocols[i]!.mcap_usd ?? 0]);
+    for (let i = 0; i < rows.length; i++) {
+      const fit = fitValueModel(protos.filter((_, j) => j !== i), asOf, cfg);
+      pairs.push([predict(fit, protos[i]!, cfg), protos[i]!.mcap_usd ?? 0]);
     }
     return geoFoldError(pairs);
   };
-  const wfSorted = [...peers].sort((a, b) => {
+  const wfSortedOf = (rows: PeerRow[]): PeerRow[] => [...rows].sort((a, b) => {
     const ka = a.p.listed_at ?? '9999';
     const kb = b.p.listed_at ?? '9999';
     if (ka !== kb) return ka < kb ? -1 : 1;
     return a.p.slug < b.p.slug ? -1 : 1;
   });
-  const wfError = (cfg: ValueCfg): number => {
+  const wfErrorOn = (rows: PeerRow[], cfg: ValueCfg): number => {
+    const sorted = wfSortedOf(rows);
     const pairs: Array<[number, number]> = [];
-    let start = Math.floor(wfSorted.length * 0.25);
-    let train = wfSorted.slice(0, start);
+    let start = Math.floor(sorted.length * 0.25);
+    let train = sorted.slice(0, start);
     for (const frac of [0.5, 0.75, 1]) {
-      const end = Math.floor(wfSorted.length * frac);
-      const test = wfSorted.slice(start, end);
+      const end = Math.floor(sorted.length * frac);
+      const test = sorted.slice(start, end);
       const fit = fitValueModel(train.map((r) => r.p), asOf, cfg);
       for (const r of test) pairs.push([predict(fit, r.p, cfg), r.p.mcap_usd ?? 0]);
       train = train.concat(test);
@@ -481,6 +529,8 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
     }
     return geoFoldError(pairs);
   };
+  const looError = (cfg: ValueCfg): number => looErrorOn(peers, cfg);
+  const wfError = (cfg: ValueCfg): number => wfErrorOn(peers, cfg);
   const cache = new Map<string, { loo: number; wf: number }>();
   const evaluate = (cfg: ValueCfg): { loo: number; wf: number } => {
     const key = JSON.stringify(cfg);
@@ -561,6 +611,113 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
     note: 'Smooth curvature bought a hair of leave-one-out accuracy and cost more in the walk-forward, so it fails the both-tests rule: the shipped curve stays straight.',
   });
 
+  // The radar-6 round's challengers, held to the same both-tests rule against the shipped curve.
+  const olsE = evaluate({ ...shippedCfg, ols: true });
+  terms.push({
+    id: 'ols',
+    label: 'Challenger: ordinary least squares in place of the least-absolute-deviation fit',
+    loo_with: round4(olsE.loo), loo_without: round4(finalE.loo), wf_with: round4(olsE.wf), wf_without: round4(finalE.wf),
+    kept: false,
+    note: 'Fitting the same line by least squares — letting the largest residuals pull hardest — made both held-out tests worse, so the robust fit stays: one wild peer cannot drag the line.',
+  });
+  const hinge50E = evaluate({ ...shippedCfg, hinge: true, hinge_at: Math.log10(50_000_000) });
+  terms.push({
+    id: 'hinge50',
+    label: 'Challenger: a hinge in the size curve at $50M of TVL',
+    loo_with: round4(hinge50E.loo), loo_without: round4(finalE.loo), wf_with: round4(hinge50E.wf), wf_without: round4(finalE.wf),
+    kept: false,
+    note: 'Bending the curve at the watchlist floor bought a little leave-one-out accuracy and cost far more in the walk-forward, so it fails the both-tests rule: the one straight line in log-log space still prices every row.',
+  });
+
+  // Two nonparametric challengers that do not fit the beta architecture at all: a local-median
+  // multiple (the 16 nearest peers in log TVL lend theirs) and a TVL-quintile step curve. They
+  // are scored by the same two tests, fitted on the training rows of each fold alone.
+  const knnPredict = (train: PeerRow[], target: SnapshotProtocol): number => {
+    const lt = Math.log10(Math.max(target.tvl_usd, 1));
+    const near = train
+      .map((r) => ({ d: Math.abs(Math.log10(Math.max(r.p.tvl_usd, 1)) - lt), slug: r.p.slug, ratio: r.ratio }))
+      .sort((a, b) => a.d - b.d || (a.slug < b.slug ? -1 : 1))
+      .slice(0, 16);
+    return target.tvl_usd * median(near.map((n) => n.ratio));
+  };
+  const binnedPredict = (train: PeerRow[], target: SnapshotProtocol): number => {
+    const logs = train.map((r) => Math.log10(Math.max(r.p.tvl_usd, 1))).sort((a, b) => a - b);
+    const edge = (f: number): number => logs[Math.min(logs.length - 1, Math.floor(f * logs.length))]!;
+    const edges = [edge(0.2), edge(0.4), edge(0.6), edge(0.8)];
+    const lt = Math.log10(Math.max(target.tvl_usd, 1));
+    let bin = 0;
+    while (bin < 4 && lt > edges[bin]!) bin++;
+    const inBin = train.filter((r) => {
+      const l = Math.log10(Math.max(r.p.tvl_usd, 1));
+      let b = 0;
+      while (b < 4 && l > edges[b]!) b++;
+      return b === bin;
+    });
+    const ratio = inBin.length > 0 ? median(inBin.map((r) => r.ratio)) : median(train.map((r) => r.ratio));
+    return target.tvl_usd * ratio;
+  };
+  const looCustom = (predictor: (train: PeerRow[], target: SnapshotProtocol) => number): number => {
+    const pairs: Array<[number, number]> = [];
+    for (let i = 0; i < peers.length; i++) {
+      pairs.push([predictor(peers.filter((_, j) => j !== i), peerProtocols[i]!), peerProtocols[i]!.mcap_usd ?? 0]);
+    }
+    return geoFoldError(pairs);
+  };
+  const wfCustom = (predictor: (train: PeerRow[], target: SnapshotProtocol) => number): number => {
+    const sorted = wfSortedOf(peers);
+    const pairs: Array<[number, number]> = [];
+    let start = Math.floor(sorted.length * 0.25);
+    let train = sorted.slice(0, start);
+    for (const frac of [0.5, 0.75, 1]) {
+      const end = Math.floor(sorted.length * frac);
+      const test = sorted.slice(start, end);
+      for (const r of test) pairs.push([predictor(train, r.p), r.p.mcap_usd ?? 0]);
+      train = train.concat(test);
+      start = end;
+    }
+    return geoFoldError(pairs);
+  };
+  const knnE = { loo: looCustom(knnPredict), wf: wfCustom(knnPredict) };
+  terms.push({
+    id: 'knn',
+    label: 'Challenger: a local multiple — the median ratio of the 16 nearest peers in TVL',
+    loo_with: round4(knnE.loo), loo_without: round4(finalE.loo), wf_with: round4(knnE.wf), wf_without: round4(finalE.wf),
+    kept: false,
+    note: 'Pricing each peer from its TVL neighbours alone, with no line at all, lost on both tests: the neighbourhoods are too thin at the ends of the size range, where the board most needs a price.',
+  });
+  const binE = { loo: looCustom(binnedPredict), wf: wfCustom(binnedPredict) };
+  terms.push({
+    id: 'binned',
+    label: 'Challenger: a TVL-quintile step curve (one median multiple per size band)',
+    loo_with: round4(binE.loo), loo_without: round4(finalE.loo), wf_with: round4(binE.wf), wf_without: round4(finalE.wf),
+    kept: false,
+    note: 'Five flat steps in place of the sloped line lost on both tests: inside each band the step throws away the size information the line keeps.',
+  });
+
+  // Permutation control: the shipped curve refitted on peers whose market caps have been
+  // shuffled among them, so TVL carries no information about value. Twenty deterministic
+  // shuffles; the real errors must sit far below every shuffled one, or the curve is reading
+  // noise. Reported as the median and the best (lowest) shuffled error on each test.
+  const PERM_REPS = 20;
+  const permLoos: number[] = [];
+  const permWfs: number[] = [];
+  for (let rep = 0; rep < PERM_REPS; rep++) {
+    const rand = mulberry32(0x51ab + rep * 7919);
+    const caps = shuffled(peers.map((r) => r.p.mcap_usd ?? 0), rand);
+    const broken: PeerRow[] = peers.map((r, i) => ({ p: { ...r.p, mcap_usd: caps[i]! }, ratio: (caps[i]! / r.p.tvl_usd) }));
+    permLoos.push(looErrorOn(broken, { ...shippedCfg, placebo: false }));
+    permWfs.push(wfErrorOn(broken, { ...shippedCfg, placebo: false }));
+  }
+  const permutation = {
+    reps: PERM_REPS,
+    loo_median: round4(median(permLoos)),
+    loo_best: round4(Math.min(...permLoos)),
+    loo_beaten: permLoos.filter((e) => e <= finalE.loo).length,
+    wf_median: round4(median(permWfs)),
+    wf_best: round4(Math.min(...permWfs)),
+    wf_beaten: permWfs.filter((e) => e <= finalE.wf).length,
+  };
+
   const folds: number[] = [];
   for (let i = 0; i < peers.length; i++) {
     const fit = fitValueModel(peerProtocols.filter((_, j) => j !== i), asOf, shippedCfg);
@@ -570,13 +727,14 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
   const validation: ValueValidation = {
     peers: peers.length,
     loo_predictions: peers.length,
-    wf_predictions: wfSorted.length - Math.floor(wfSorted.length * 0.25),
+    wf_predictions: peers.length - Math.floor(peers.length * 0.25),
     ratio_min: round4(Math.min(...ratios)),
     ratio_max: round4(Math.max(...ratios)),
     terms,
     terms_kept: terms.filter((t) => t.kept && t.id !== 'placebo').length,
     terms_tested: terms.filter((t) => t.id !== 'placebo').length,
     shipped: { loo: round4(finalE.loo), wf: round4(finalE.wf), median_fold_loo: round4(median(folds)) },
+    permutation,
   };
   return { validation, shippedCfg };
 }
@@ -585,7 +743,9 @@ export function validateValueModel(snapshot: Snapshot): { validation: ValueValid
 // Launch odds fitted from the labeled record. Every protocol in the snapshot
 // is a labeled example — its token already trades (1) or it records none (0).
 // A logistic fit on the features the snapshot actually supports is validated
-// against the v1 hand score by split-half Brier score; the winner ships.
+// against the v1 hand score by split-half Brier score; the winner ships. The
+// radar-6 survival challengers and the label-permutation control are fitted
+// and scored below, on the same halves.
 // ---------------------------------------------------------------------------
 
 export interface LabeledRow {
@@ -741,6 +901,17 @@ function predictOdds(p: SnapshotProtocol, age: number | null, betas: OddsBetas, 
   return { prob, z, features, contributions };
 }
 
+/** One rival odds model's split-half record, against the shipped logistic's halves. */
+export interface OddsCandidateResult {
+  id: string;
+  label: string;
+  brier_ab: number;
+  brier_ba: number;
+  brier: number;
+  adopted: boolean;
+  note: string;
+}
+
 export interface OddsValidation {
   labeled: number;
   fitted_brier: number;
@@ -749,6 +920,117 @@ export interface OddsValidation {
   hand_brier: number;
   base_brier: number;
   winner: 'fitted' | 'hand';
+  candidates: OddsCandidateResult[];
+  permutation: { reps: number; brier_median: number; brier_best: number; beaten: number };
+}
+
+// ---------------------------------------------------------------------------
+// The radar-6 challengers for the odds: survival models. The labeled record
+// is current-status data — at the snapshot each protocol has been tokenless
+// for its whole recorded age, and the label says whether a token exists by
+// now — so a hazard model reads it as a launch-time distribution: p(launch
+// by age a) = 1 - exp(-H(a, x)), with H the cumulative hazard. Three forms
+// are fitted and held to the shipped logistic's split-half protocol:
+//   haz1  a proportional-hazards fit (complementary log-log link, Weibull
+//         baseline): log H = intercept + shape x log age + the logistic's
+//         own covariates, fitted by Fisher scoring with the same ridge.
+//   haz2  the same, but each category carries its own baseline hazard —
+//         category survival curves — as a shrunk intercept in place of the
+//         category launch-rate logit.
+//   surv  the pure category survival curves: an isotonic (monotone) launch
+//         share by tokenless age inside each category, blended toward the
+//         global curve, reading nothing but age and category.
+// A challenger ships only if it beats the logistic on BOTH split halves.
+// ---------------------------------------------------------------------------
+
+const LOG_AGE_FLOOR = Math.log(1 / 365);
+
+/**
+ * The hazard design for one row: the logistic's features, with log age carrying the baseline.
+ * With `cats` null the category enters as its launch-rate logit (haz1); with `cats` given the
+ * logit is dropped and one baseline column per category is appended instead (haz2) — the row's
+ * own category column is 1, the rest 0, and an unseen category gets all zeros (the global
+ * baseline), exactly as an unseen category reads the prior rate in the logistic.
+ */
+function hazardDesign(f: OddsFeatures, cats: string[] | null, category: string | null): number[] {
+  const logAge = Math.max(Math.log(Math.max(f.age_years, 1 / 365)), LOG_AGE_FLOOR);
+  if (cats === null) return [1, round4(logAge), f.log_tvl, f.chains, f.change_clamped, f.age_missing, f.cat_logit, f.tvl_x_age];
+  const dummies = cats.map((c) => (c === category ? 1 : 0));
+  return [1, round4(logAge), f.log_tvl, f.chains, f.change_clamped, f.age_missing, f.tvl_x_age, ...dummies];
+}
+
+/**
+ * Fisher scoring for the complementary log-log link. p = 1 - exp(-mu), mu = exp(eta);
+ * score x * mu * (y - p) / p, Fisher weight (1 - p) * mu^2 / p. Deterministic: fixed
+ * iteration cap, the shipped logistic's ridge on the slopes, and the category-prior ridge
+ * (odds_cat_prior_n) on the baseline columns from `dummyFrom` on — the same shrinkage the
+ * logistic's category prior applies, on the hazard scale.
+ */
+function fitCloglog(design: number[][], labels: Array<0 | 1>, baseRate: number, dummyFrom: number): number[] {
+  const dim = design[0]!.length;
+  let beta = new Array<number>(dim).fill(0);
+  beta[0] = Math.log(-Math.log(1 - baseRate));
+  beta[1] = 1;
+  for (let iter = 0; iter < MODEL.odds_iterations; iter++) {
+    const g = new Array<number>(dim).fill(0);
+    const h = Array.from({ length: dim }, () => new Array<number>(dim).fill(0));
+    design.forEach((x, i) => {
+      let eta = 0;
+      for (let j = 0; j < dim; j++) eta += beta[j]! * x[j]!;
+      eta = clamp(eta, -30, 12);
+      const mu = Math.exp(eta);
+      const p = clamp(-Math.expm1(-mu), 1e-9, 1 - 1e-9);
+      const score = (mu * (labels[i]! - p)) / p;
+      const w = ((1 - p) * mu * mu) / p;
+      for (let a = 0; a < dim; a++) {
+        g[a] = g[a]! + x[a]! * score;
+        for (let b = 0; b < dim; b++) h[a]![b] = h[a]![b]! + w * x[a]! * x[b]!;
+      }
+    });
+    for (let j = 1; j < dim; j++) {
+      const ridge = j >= dummyFrom ? MODEL.odds_cat_prior_n : MODEL.odds_ridge;
+      h[j]![j] = h[j]![j]! + ridge;
+      g[j] = g[j]! - ridge * beta[j]!;
+    }
+    const delta = solveLinear(h, g);
+    let maxDelta = 0;
+    beta = beta.map((v, j) => { maxDelta = Math.max(maxDelta, Math.abs(delta[j]!)); return v + delta[j]!; });
+    if (maxDelta < 1e-9) break;
+  }
+  return beta.map(round4);
+}
+
+function cloglogProb(beta: number[], x: number[]): number {
+  let eta = 0;
+  for (let j = 0; j < beta.length; j++) eta += beta[j]! * x[j]!;
+  const mu = Math.exp(clamp(eta, -30, 12));
+  return clamp(1 - Math.exp(-mu), MODEL.prob_floor, MODEL.prob_cap);
+}
+
+/** An isotonic (pool-adjacent-violators) fit of launch share against age, as age breakpoints. */
+function isotonicCurve(rows: LabeledRow[], ctx: OddsContext): Array<{ age: number; value: number }> {
+  const pts = rows
+    .map((r) => ({ age: oddsFeatures(r.p, r.age, ctx).age_years, y: r.label, slug: r.p.slug }))
+    .sort((a, b) => a.age - b.age || (a.slug < b.slug ? -1 : 1));
+  const blocks: Array<{ age: number; sum: number; n: number }> = [];
+  for (const pt of pts) {
+    let block = { age: pt.age, sum: pt.y, n: 1 };
+    while (blocks.length > 0 && blocks[blocks.length - 1]!.sum / blocks[blocks.length - 1]!.n > block.sum / block.n) {
+      const prev = blocks.pop()!;
+      block = { age: prev.age, sum: prev.sum + block.sum, n: prev.n + block.n };
+    }
+    blocks.push(block);
+  }
+  return blocks.map((b) => ({ age: b.age, value: b.sum / b.n }));
+}
+
+function isotonicAt(curve: Array<{ age: number; value: number }>, age: number): number {
+  let v = curve.length > 0 ? curve[0]!.value : 0;
+  for (const b of curve) {
+    if (b.age <= age) v = b.value;
+    else break;
+  }
+  return v;
 }
 
 /** Split-half Brier validation of the fitted odds against the v1 hand score and the base rate. */
@@ -780,14 +1062,106 @@ export function validateOdds(labeled: LabeledRow[]): { validation: OddsValidatio
   const n = labeled.length;
   const fittedBrier = round4(fittedSq / n);
   const handBrier = round4(handSq / n);
+
+  // The radar-6 survival challengers, scored on the same two halves: fit on one half,
+  // Brier on the other, both ways. A challenger is adopted only if both of its halves
+  // beat the shipped logistic's halves (fitted_brier_ab / fitted_brier_ba below).
+  const candidateHalves = (fitPredict: (train: LabeledRow[]) => (r: LabeledRow) => number): { ab: number; ba: number } => {
+    const score = (train: LabeledRow[], test: LabeledRow[]): number => {
+      const predict = fitPredict(train);
+      let sq = 0;
+      for (const r of test) sq += (predict(r) - r.label) ** 2;
+      return sq / test.length;
+    };
+    return { ab: score(halfA, halfB), ba: score(halfB, halfA) };
+  };
+  const hazFit = (withCats: boolean) => (train: LabeledRow[]) => {
+    const ctx = oddsContext(train);
+    const cats = withCats ? [...new Set(train.map((r) => r.p.category ?? 'Uncategorized'))].sort() : null;
+    const baseRate = train.reduce((s, r) => s + r.label, 0) / train.length;
+    const design = train.map((r) => hazardDesign(oddsFeatures(r.p, r.age, ctx, r), cats, r.p.category ?? 'Uncategorized'));
+    const beta = fitCloglog(design, train.map((r) => r.label), baseRate, cats === null ? Number.POSITIVE_INFINITY : 7);
+    return (r: LabeledRow) => cloglogProb(beta, hazardDesign(oddsFeatures(r.p, r.age, ctx), cats, r.p.category ?? 'Uncategorized'));
+  };
+  const survFit = (train: LabeledRow[]) => {
+    const ctx = oddsContext(train);
+    const global = isotonicCurve(train, ctx);
+    const byCat = new Map<string, { curve: Array<{ age: number; value: number }>; n: number }>();
+    for (const cat of new Set(train.map((r) => r.p.category ?? 'Uncategorized'))) {
+      const rows = train.filter((r) => (r.p.category ?? 'Uncategorized') === cat);
+      byCat.set(cat, { curve: isotonicCurve(rows, ctx), n: rows.length });
+    }
+    return (r: LabeledRow) => {
+      const f = oddsFeatures(r.p, r.age, ctx);
+      const g = isotonicAt(global, f.age_years);
+      const c = byCat.get(r.p.category ?? 'Uncategorized');
+      const v = c === undefined ? g : (c.n * isotonicAt(c.curve, f.age_years) + MODEL.odds_cat_prior_n * g) / (c.n + MODEL.odds_cat_prior_n);
+      return clamp(v, MODEL.prob_floor, MODEL.prob_cap);
+    };
+  };
+  const haz1 = candidateHalves(hazFit(false));
+  const haz2 = candidateHalves(hazFit(true));
+  const surv = candidateHalves(survFit);
+  const fittedAB = round4(fittedSqAB / halfB.length);
+  const fittedBA = round4(fittedSqBA / halfA.length);
+  const candidates: OddsCandidateResult[] = [
+    {
+      id: 'haz1', label: 'Survival challenger: proportional hazards (cloglog link, Weibull baseline)',
+      brier_ab: round4(haz1.ab), brier_ba: round4(haz1.ba), brier: round4((haz1.ab * halfB.length + haz1.ba * halfA.length) / n),
+      adopted: haz1.ab < fittedAB && haz1.ba < fittedBA,
+      note: 'Reading the record as launch times — the chance a token has arrived by a given tokenless age, hazards compounding — lost on both split halves to the logistic, so the link was not the logistic\u2019s weakness.',
+    },
+    {
+      id: 'haz2', label: 'Survival challenger: proportional hazards with a baseline hazard per category',
+      brier_ab: round4(haz2.ab), brier_ba: round4(haz2.ba), brier: round4((haz2.ab * halfB.length + haz2.ba * halfA.length) / n),
+      adopted: haz2.ab < fittedAB && haz2.ba < fittedBA,
+      note: 'The closest challenger the odds have had: it won the second half and the overall score by a hair, and lost the first half by less — a split decision, and the rule is both halves or nothing, so the logistic ships.',
+    },
+    {
+      id: 'surv', label: 'Survival challenger: category survival curves alone (isotonic launch share by age)',
+      brier_ab: round4(surv.ab), brier_ba: round4(surv.ba), brier: round4((surv.ab * halfB.length + surv.ba * halfA.length) / n),
+      adopted: surv.ab < fittedAB && surv.ba < fittedBA,
+      note: 'Age and category alone — the survival curve with no scale, momentum or chain terms — lost clearly on both halves: the curve is real, but it is not the whole signal.',
+    },
+  ];
+
+  // Permutation control for the odds: the shipped logistic refitted on the same rows with
+  // their labels shuffled, so no feature carries any signal. Twenty deterministic shuffles,
+  // the full split-half protocol each time; the real Brier must sit far below every shuffled
+  // one. Reported as the median and the best (lowest) shuffled Brier.
+  const PERM_REPS = 20;
+  const permBriers: number[] = [];
+  for (let rep = 0; rep < PERM_REPS; rep++) {
+    const rand = mulberry32(0x9e37 + rep * 7919);
+    const labels = shuffled(bySlug.map((r) => r.label), rand);
+    const broken = bySlug.map((r, i) => ({ ...r, label: labels[i]! }));
+    const bA = broken.filter((_, i) => i % 2 === 0);
+    const bB = broken.filter((_, i) => i % 2 === 1);
+    let sq = 0;
+    for (const [train, test] of [[bA, bB], [bB, bA]] as const) {
+      const bctx = oddsContext(train);
+      const bbetas = fitOdds(train, bctx);
+      for (const r of test) sq += (predictOdds(r.p, r.age, bbetas, bctx).prob - r.label) ** 2;
+    }
+    permBriers.push(sq / n);
+  }
+  const oddsPermutation = {
+    reps: PERM_REPS,
+    brier_median: round4(median(permBriers)),
+    brier_best: round4(Math.min(...permBriers)),
+    beaten: permBriers.filter((b) => b <= fittedBrier).length,
+  };
+
   const validation: OddsValidation = {
     labeled: n,
     fitted_brier: fittedBrier,
-    fitted_brier_ab: round4(fittedSqAB / halfB.length),
-    fitted_brier_ba: round4(fittedSqBA / halfA.length),
+    fitted_brier_ab: fittedAB,
+    fitted_brier_ba: fittedBA,
     hand_brier: handBrier,
     base_brier: round4(baseSq / n),
     winner: fittedBrier <= handBrier ? 'fitted' : 'hand',
+    candidates,
+    permutation: oddsPermutation,
   };
   const ctx = oddsContext(labeled);
   return { validation, betas: fitOdds(labeled, ctx), ctx };

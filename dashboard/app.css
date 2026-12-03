@@ -112,7 +112,7 @@ ol.steps .cost { color: var(--accent); font-size: 12px; font-family: var(--mono)
 .chart svg { display: block; width: 100%; height: auto; }
 
 /* v2 cover: validation cards, accounting strip, evidence table, verdicts */
-.cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 14px; }
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; }
 .cards .fact b { font-size: 17px; }
 .fact .cardsub { display: block; color: var(--faint); font-size: 11px; text-transform: none; letter-spacing: 0; margin-top: 2px; }
 .acct { margin-top: 10px; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 12.5px; color: var(--muted); }
